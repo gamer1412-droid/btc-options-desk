@@ -1,5 +1,6 @@
 import { STRATEGY_CONFIG } from "../config/strategyConfig.js";
 import { evaluateEntryRules } from "./rulesEngine.js";
+import { resolveStopMultiplier } from "./exitEngine.js";
 
 /**
  * Parse Binance /eapi/v1/account response into a clean object.
@@ -250,16 +251,26 @@ export function calculatePositionSize(accountInfo, opp, btcPrice, sizeMultiplier
   const perTradeMax = hasRealAccount ? equity * PER_TRADE_PCT : 0;
 
   // ─── Margin estimation per 1 BTC ──────────────────────────────────────────
-  const isSingleLeg = opp.strategy === "SINGLE_PUT" || opp.strategy === "SINGLE_CALL" || opp.strategy === "SHORT_PUT";
+  const isSingleLeg = opp.strategy === "SINGLE_PUT" || opp.strategy === "SINGLE_CALL" || opp.strategy === "SHORT_PUT" || opp.strategy === "SHORT_CALL";
   const marginPerBtc = btcPrice * (isSingleLeg ? 0.15 : 0.20);
   const totalPremiumPerBtc = opp.totalPremium || opp.markPrice || 0;
   const totalThetaPerBtc = opp.totalTheta || Math.abs(opp.theta || 0);
+
+  // ─── Strategy-aware stop loss (same source as live exit alerts) ───────────
+  const strategyKey = opp.strategy || "SINGLE";
+  const stopMultiple = resolveStopMultiplier(opp.dte, cfg, strategyKey);
+  let maxLossPerBtc = totalPremiumPerBtc * stopMultiple;
+  const condorMaxRisk = Number(opp.maxRisk ?? opp.maxLossPerBtc ?? 0);
+  if (strategyKey === "IRON_CONDOR" && condorMaxRisk > 0) {
+    const riskStop = condorMaxRisk * ((cfg.exit.condorMaxRiskStopPct ?? 50) / 100);
+    maxLossPerBtc = Math.min(maxLossPerBtc, riskStop);
+  }
 
   // ─── Calculate lot recommendations ────────────────────────────────────────
   const lots = LOT_SIZES.map(size => {
     const marginRequired = marginPerBtc * size;
     const premiumReceived = totalPremiumPerBtc * size;
-    const maxLoss = (totalPremiumPerBtc * cfg.exit.hardStopLossMultiplier) * size; // 2x premium stop-loss rule
+    const maxLoss = maxLossPerBtc * size;
     const riskPct = hasRealAccount ? (maxLoss / equity) * 100 : 0;
     const marginPctOfEquity = hasRealAccount ? (marginRequired / equity) * 100 : 0;
     const thetaPerDay = totalThetaPerBtc * size;
@@ -301,6 +312,8 @@ export function calculatePositionSize(accountInfo, opp, btcPrice, sizeMultiplier
     perTradeMax: Math.round(perTradeMax),
     maxTotalMargin: Math.round(maxTotalMargin),
     marginPerBtc: Math.round(marginPerBtc),
+    stopMultiple,
+    maxLossPerBtc: Math.round(maxLossPerBtc * 100) / 100,
     sizeMultiplier,
     lots,
     recommendedLot: hasRealAccount ? bestLot : null,

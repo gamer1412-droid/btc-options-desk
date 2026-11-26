@@ -1,4 +1,7 @@
-// ─── Paper Trading & Strategy Simulator Engine ─────────────────────────────
+// ─── Paper Trading & Strategy Simulator Engine v2.0 ────────────────────────
+import { STRATEGY_CONFIG } from "../config/strategyConfig.js";
+import { resolveStopMultiplier, resolveTargetTpPct } from "./exitEngine.js";
+
 const STORAGE_KEY = "btc_desk_paper_trades_v1";
 
 export function loadPaperTrades() {
@@ -43,7 +46,10 @@ export function openPaperTrade(opp, size = 1) {
     entryBtcPrice: opp.btcPrice,
     premiumPerBtc,
     initialPremiumTotal: premiumPerBtc * normalizedSize,
+    maxRisk: Number(opp.maxRisk ?? opp.maxLoss ?? opp.maxLossPerBtc ?? 0) || 0,
     currentPnl: 0,
+    peakPnlPct: 0,
+    maxDrawdownPct: 0,
     legs: [
       putLeg && {
         type: "PUT",
@@ -70,10 +76,11 @@ export function openPaperTrade(opp, size = 1) {
 }
 
 /**
- * Mark an open short-premium paper trade to current option prices.
+ * Mark an open short-premium paper trade to current option prices & evaluate TP/SL.
  * P&L per leg = (entry mark - current mark) * BTC quantity.
+ * Supports optional `autoManage: true` to automatically close when TP/SL/DTE rules fire.
  */
-export function markPaperTrade(trade, marksBySymbol = new Map()) {
+export function markPaperTrade(trade, marksBySymbol = new Map(), options = {}) {
   if (!trade || trade.status !== "OPEN" || !Array.isArray(trade.legs)) return trade;
 
   let hasLiveMark = false;
@@ -84,7 +91,14 @@ export function markPaperTrade(trade, marksBySymbol = new Map()) {
     const nextMark = Number(rawMark?.markPrice ?? rawMark);
     if (!Number.isFinite(nextMark) || nextMark < 0) return leg;
     hasLiveMark = true;
-    return { ...leg, markPrice: nextMark };
+    const askPrice = Number(rawMark?.askPrice);
+    const delta = Number(rawMark?.delta);
+    return {
+      ...leg,
+      markPrice: nextMark,
+      ...(Number.isFinite(askPrice) && askPrice > 0 ? { askPrice } : {}),
+      ...(Number.isFinite(delta) ? { delta } : {}),
+    };
   });
 
   if (!hasLiveMark || legs.length === 0) {
@@ -98,25 +112,109 @@ export function markPaperTrade(trade, marksBySymbol = new Map()) {
     return sum + ((entry - mark) * size);
   }, 0);
 
-  return {
+  const hasAllAsks = legs.every(l => Number.isFinite(l.askPrice) && l.askPrice > 0);
+  const executablePnl = hasAllAsks
+    ? legs.reduce((sum, leg) => sum + (((Number(leg.entryPrice) || 0) - leg.askPrice) * size), 0)
+    : null;
+
+  const roundedPnl = Math.round(currentPnl * 100) / 100;
+  const initPrem = Number(trade.initialPremiumTotal) || 0;
+  const pnlPct = initPrem > 0 ? (roundedPnl / initPrem) * 100 : 0;
+  const peakPnlPct = Math.max(Number(trade.peakPnlPct) || 0, pnlPct);
+  const maxDrawdownPct = Math.min(Number(trade.maxDrawdownPct) || 0, pnlPct);
+
+  // Remaining DTE calculation from expiryDate if available
+  let currentDte = Number(trade.dte) || 0;
+  if (trade.expiryDate) {
+    const parsed = Date.parse(`${trade.expiryDate}T08:00:00Z`);
+    if (Number.isFinite(parsed)) {
+      currentDte = Math.max(0, Math.ceil((parsed - Date.now()) / 86400000));
+    }
+  }
+  const daysHeld = trade.openedAt
+    ? Math.max(0, (Date.now() - Date.parse(trade.openedAt)) / 86400000)
+    : 0;
+
+  const cfg = options.config || STRATEGY_CONFIG;
+  const tpTargetPct = resolveTargetTpPct(options.profileKey, cfg);
+  const quickTpPct = cfg.exit?.quickTpPct ?? 30;
+  const quickTpDays = cfg.exit?.quickTpDays ?? 4;
+  const slMult = resolveStopMultiplier(currentDte, cfg, trade.strategy);
+  const trailingArm = cfg.exit?.trailingArmPct ?? 25;
+  const trailingPullback = cfg.exit?.trailingPullbackPct ?? 12;
+  const breakevenArm = cfg.exit?.breakevenArmPct ?? 20;
+  const breakevenFloor = cfg.exit?.breakevenFloorPct ?? 3;
+  const dteStop = cfg.exit?.dteStop ?? 2;
+
+  // Same stop math as the live exit engine: short premium is stopped against
+  // credit received, and an Iron Condor is capped by a % of defined max risk.
+  let stopLossDollar = initPrem * slMult;
+  let stopLabel = `${slMult}X`;
+  const maxRisk = Number(trade.maxRisk) || 0;
+  if (trade.strategy === "IRON_CONDOR" && maxRisk > 0) {
+    const riskStop = maxRisk * ((cfg.exit?.condorMaxRiskStopPct ?? 50) / 100);
+    if (riskStop < stopLossDollar) {
+      stopLossDollar = riskStop;
+      stopLabel = "MAX_RISK";
+    }
+  }
+
+  let exitTrigger = null;
+  if (stopLossDollar > 0 && roundedPnl <= -stopLossDollar) {
+    exitTrigger = `AUTO_STOP_LOSS_${stopLabel}`;
+  } else if (daysHeld <= quickTpDays && pnlPct >= quickTpPct) {
+    exitTrigger = "AUTO_QUICK_TP";
+  } else if (pnlPct >= tpTargetPct) {
+    exitTrigger = "AUTO_TP";
+  } else if (currentDte <= dteStop) {
+    exitTrigger = "AUTO_DTE_EXIT";
+  } else if (peakPnlPct >= trailingArm && pnlPct > breakevenFloor && (peakPnlPct - pnlPct) >= trailingPullback) {
+    exitTrigger = "AUTO_TRAILING_TP";
+  } else if (peakPnlPct >= breakevenArm && pnlPct <= breakevenFloor) {
+    exitTrigger = "AUTO_BREAKEVEN_STOP";
+  }
+
+  const nextTrade = {
     ...trade,
+    dte: currentDte,
     legs,
-    currentPnl: Math.round(currentPnl * 100) / 100,
+    currentPnl: roundedPnl,
+    executablePnl: executablePnl != null ? Math.round(executablePnl * 100) / 100 : null,
+    peakPnlPct: Math.round(peakPnlPct * 10) / 10,
+    maxDrawdownPct: Math.round(maxDrawdownPct * 10) / 10,
+    tpTargetDollar: Math.round(initPrem * (tpTargetPct / 100) * 100) / 100,
+    tp1TargetDollar: Math.round(initPrem * ((cfg.exit?.tp1Pct ?? 25) / 100) * 100) / 100,
+    slLimitDollar: -Math.round(stopLossDollar * 100) / 100,
+    recommendedExit: exitTrigger,
     lastMarkedAt: new Date().toISOString(),
     pricingStatus: "LIVE_MARK",
   };
+
+  if (options.autoManage && exitTrigger) {
+    return {
+      ...nextTrade,
+      status: "CLOSED",
+      closedAt: new Date().toISOString(),
+      closeReason: exitTrigger,
+      finalPnl: executablePnl != null ? Math.round(executablePnl * 100) / 100 : roundedPnl,
+    };
+  }
+
+  return nextTrade;
 }
 
-export function closePaperTrade(tradeId, reason = "MANUAL_EXIT") {
+export function closePaperTrade(tradeId, reason = null) {
   const trades = loadPaperTrades();
   const updated = trades.map(t => {
     if (t.id === tradeId && t.status === "OPEN") {
+      const pnl = t.executablePnl != null ? Number(t.executablePnl) || 0 : Number(t.currentPnl) || 0;
+      const resolvedReason = reason || (pnl >= 0 ? "MANUAL_PROFIT_TAKE" : "MANUAL_STOP_LOSS");
       return {
         ...t,
         status: "CLOSED",
         closedAt: new Date().toISOString(),
-        closeReason: reason,
-        finalPnl: t.currentPnl,
+        closeReason: resolvedReason,
+        finalPnl: pnl,
       };
     }
     return t;

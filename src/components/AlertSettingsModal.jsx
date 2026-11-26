@@ -264,7 +264,7 @@ export function AlertSettingsModal({
           {toggleRow(
             "criticalDefense",
             "🚨 Critical Defense (ฉุกเฉินระดับสูง)",
-            "Stop Loss แตะ 2× Premium, Delta >= 0.65 (Action Level), หรือ DTE <= 2 วัน",
+            "Stop Loss ตามกลยุทธ์ (1.5–2× Credit), Delta >= 0.65 (Action Level), หรือ DTE <= 2 วัน",
             "🚨",
             T.red
           )}
@@ -279,10 +279,26 @@ export function AlertSettingsModal({
 
           {toggleRow(
             "takeProfit",
-            "🎯 Take Profit 35% Target",
-            "กำไรถึงเป้าหมาย 35% ของ Premium รับ — ปิดล็อกกำไรเพื่อปลดล็อก Margin หมุนรอบเร็ว",
+            "🎯 Take Profit 2-Step (25% / 35% + Quick TP)",
+            "TP1 25% ปิดครึ่งและเลื่อน Stop ไป Breakeven · Quick TP 30% (<=4d) · TP2 35%/Profile",
             "🎯",
             T.green
+          )}
+
+          {toggleRow(
+            "trailingTp",
+            "🔒 Trailing Profit Lock & Breakeven Stop",
+            "ติดตาม Peak Profit แล้วเตือนล็อกกำไรเมื่อถอยกลับ หรือเตือนกันทุนเมื่อกำไรไหลคืน",
+            "🔒",
+            T.blue
+          )}
+
+          {toggleRow(
+            "strategyGroupAlerts",
+            "🦅 Package TP/SL (Strangle / Iron Condor)",
+            "ประเมินกำไร/ขาดทุนรวมทั้งชุด Strangle หรือ Iron Condor เพื่อป้องกันการปิดขาเดียวแล้วพอร์ตเอียง",
+            "🦅",
+            T.purple
           )}
 
           {toggleRow(
@@ -480,7 +496,7 @@ export function AlertSettingsModal({
           lineHeight: 1.5,
           fontFamily: T.fontSans,
         }}>
-          💡 <strong>Tip:</strong> ระบบมี <strong>State-Aware Escalation</strong> ในตัว — สัญญาที่เตือน Delta 0.38 จะไม่บล็อกสัญญาณ Delta 0.65 หรือ Stop Loss 2× Premium
+          💡 <strong>Tip:</strong> ระบบมี <strong>State-Aware Escalation</strong> ในตัว — สัญญาที่เตือน Delta 0.38 จะไม่บล็อกสัญญาณ Delta 0.65 หรือ Stop Loss ตามกลยุทธ์
         </div>
       </div>
     </div>

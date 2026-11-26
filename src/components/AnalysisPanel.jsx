@@ -40,7 +40,7 @@ PROPOSED SHORT PUT SETUP:
 - Total Theta: +$${currentPos.totalTheta}/day
 - Annualized Yield (ROM): ${currentPos.annualizedYield}%
 
-Respond in Thai language according to v3.0 Trading Rules (Take Profit target 35%, Hard Stop Loss 2x premium, DTE exit <= 2). Format your response as:
+Respond in Thai language according to v3.1 Trading Rules (TP1 25% close half + move stop to breakeven, TP2 35% close rest, Stop 1.5x credit for Short Put, DTE exit <= 2). Format your response as:
 
 **สถานะ:** [GOOD TO ENTER / WAIT / AVOID]
 **Action แนะนำ:** [OPEN SHORT PUT / WAIT FOR BETTER SPOT LEVEL / ADJUST STRIKE]
@@ -48,8 +48,8 @@ Respond in Thai language according to v3.0 Trading Rules (Take Profit target 35%
 **การประเมินความคุ้มค่าและความเสี่ยง:** (3-4 ประโยค อธิบายความกว้างของ Downside Buffer, แนวรับ BTC และ Theta Decay)
 
 **แผนการจัดการ Position (Plan of Action):**
-- Take Profit: [แนะนำจุดปิดทำกำไร 35% เพื่อหมุนเงินเร็ว หรือ 30% ใน 4 วันแรก]
-- Stop Loss: [แนะนำจุดตัดขาดทุน 2x Premium เมื่อราคาลงหลุด Breakeven]
+- Take Profit: [TP1 25% ปิดครึ่งและเลื่อน Stop ไป Breakeven, TP2 35% ปิดที่เหลือ หรือ Quick TP 30% ใน 4 วันแรก]
+- Stop Loss: [ตัดขาดทุนเมื่อขาดทุน 1.5x Credit หรือ Mark แตะระดับ Stop ที่ระบบคำนวณ]
 - Defense Trigger: [แนะนำเฝ้าระวังเมื่อ Delta >= 0.38 และเตรียม Action เมื่อ Delta >= 0.52]
 
 **คำแนะนำการเปิดออเดอร์บน Binance:** (สรุปสิ่งที่ต้องเปิดใน Binance Options)`;
@@ -69,7 +69,7 @@ PROPOSED SKEWED STRANGLE SETUP:
 - Total Theta: +$${currentPos.totalTheta}/day
 - Safe Zone: $${Number(currentPos.breakevenLow).toLocaleString()} – $${Number(currentPos.breakevenHigh).toLocaleString()}
 
-Respond in Thai language according to v3.0 Trading Rules (Take Profit target 35%, Hard Stop Loss 2x premium, DTE exit <= 2). Format your response as:
+Respond in Thai language according to v3.1 Trading Rules (TP1 25% close half + move stop to breakeven, TP2 35% close rest, Stop 2x credit for Strangle, DTE exit <= 2). Format your response as:
 
 **สถานะ:** [GOOD TO ENTER / WAIT / AVOID]
 **Action แนะนำ:** [OPEN SKEWED STRANGLE / WAIT FOR BETTER IV / ADJUST STRIKE]
@@ -77,8 +77,8 @@ Respond in Thai language according to v3.0 Trading Rules (Take Profit target 35%
 **การประเมินความคุ้มค่าและความเสี่ยง:** (3-4 ประโยค อธิบายความกว้างของ Safe Zone, ความได้เปรียบของ Call ไกลพิเศษ และ Theta)
 
 **แผนการจัดการ Position (Plan of Action):**
-- Take Profit: [แนะนำจุดปิดทำกำไร 35% เพื่อปลดล็อก Margin]
-- Stop Loss: [ตัดขาดทุน 2x Premium หรือราคาหลุดกรอบ Breakeven]
+- Take Profit: [TP1 25% ปิดครึ่งและเลื่อน Stop ไป Breakeven, TP2 35% ปิดที่เหลือ]
+- Stop Loss: [ตัดขาดทุน 2x Credit หรือราคาหลุดกรอบ Breakeven]
 - Roll Plan: [จังหวะที่ควร Roll ขาที่ถูกทดสอบ]
 
 **คำแนะนำการเปิดออเดอร์บน Binance:** (สรุปสิ่งที่ต้องเปิดใน Binance Options)`;
@@ -98,7 +98,7 @@ PROPOSED STRANGLE SETUP:
 - Total Theta: +$${currentPos.totalTheta}/day
 - Breakeven Range: $${Number(currentPos.breakevenLow).toLocaleString()} – $${Number(currentPos.breakevenHigh).toLocaleString()}
 
-Respond in Thai language according to v3.0 Trading Rules (Take Profit 35%, Hard Stop Loss 2x premium, DTE exit <= 2). Format your response as:
+Respond in Thai language according to v3.1 Trading Rules (TP1 25% close half + move stop to breakeven, TP2 35% close rest, Stop 2x credit for Strangle, DTE exit <= 2). Format your response as:
 
 **สถานะ:** [GOOD TO ENTER / WAIT / AVOID]
 **Action แนะนำ:** [OPEN POSITION / WAIT FOR BETTER IV / ADJUST STRIKE]
@@ -106,14 +106,14 @@ Respond in Thai language according to v3.0 Trading Rules (Take Profit 35%, Hard 
 **การประเมินความคุ้มค่าและความเสี่ยง:** (3-4 ประโยค อธิบายความกว้างของ Safe Zone, IV และ Theta)
 
 **แผนการจัดการ Position (Plan of Action):**
-- Take Profit: [แนะนำจุดปิดทำกำไร 35% หรือ Quick TP 30% ใน 4 วันแรก]
-- Stop Loss: [แนะนำจุดตัดขาดทุนเมื่อราคาแตะ Strike หรือ 2x Premium]
+- Take Profit: [TP1 25% ปิดครึ่งและเลื่อน Stop ไป Breakeven, TP2 35% ปิดที่เหลือ หรือ Quick TP 30% ใน 4 วันแรก]
+- Stop Loss: [ตัดขาดทุนเมื่อขาดทุน 2x Credit หรือ Mark แตะระดับ Stop ที่ระบบคำนวณ]
 - Roll Plan: [จังหวะที่ควร Roll ขยายเวลา]
 
 **คำแนะนำการเปิดออเดอร์บน Binance:** (สรุปสิ่งที่ต้องเปิดใน Binance Options)`;
     } else {
       prompt = `You are an expert BTC options trader specializing in short premium strategies (Short Strangle, Short Put, Short Call).
-Analyze this active position and give a concise, actionable recommendation according to v3.0 Trading Rules (Take Profit 35%, Stop Loss 2x premium, Delta Warning 0.38, Defensive Mode 0.52, Action Level 0.65, DTE exit <= 2).
+Analyze this active position and give a concise, actionable recommendation according to v3.1 Trading Rules (TP1 25% partial + move stop to breakeven, TP2 35% full exit, strategy stop 1.5–2x credit, Delta Warning 0.38, Defensive Mode 0.52, Action Level 0.65, DTE exit <= 2).
 
 MARKET DATA:
 - BTC Price: $${currentBtcPrice?.toLocaleString() ?? "unknown"}
@@ -140,8 +140,8 @@ Respond in Thai language. Format your response as:
 
 **จุดเฝ้าระวัง:**
 - Delta trigger: [Delta >= 0.38 เฝ้าระวัง, Delta >= 0.52 โหมดป้องกัน, Delta >= 0.65 แอ็กชัน]
-- TP: [กำไร >= 35% ปิดทันที]
-- SL: [ขาดทุนแตะ 2x Premium คัททันที]
+- TP: [TP1 กำไร >= 25% ปิดครึ่งและเลื่อน Stop ไป Breakeven, TP2 กำไร >= 35% ปิดที่เหลือ]
+- SL: [ขาดทุนแตะ 1.5–2x Credit หรือ Mark แตะ Stop ที่ระบบคำนวณ]
 - DTE: [เหลือ <= 2 วัน ปิดทันที]
 
 **หากราคา BTC เคลื่อนไหว:**

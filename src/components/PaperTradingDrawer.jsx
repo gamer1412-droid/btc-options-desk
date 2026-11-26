@@ -17,6 +17,7 @@ export function PaperTradingDrawer({
   onClose,
 }) {
   const [trades, setTrades] = useState([]);
+  const [autoExit, setAutoExit] = useState(true);
 
   const refreshTrades = useCallback(() => {
     const list = loadPaperTrades();
@@ -26,11 +27,11 @@ export function PaperTradingDrawer({
         .filter(mark => mark?.symbol)
         .map(mark => [mark.symbol, mark])
     );
-    const updated = list.map(t => markPaperTrade(t, marksMap));
+    const updated = list.map(t => markPaperTrade(t, marksMap, { autoManage: autoExit }));
 
     setTrades(updated);
     savePaperTrades(updated);
-  }, [optionMarks]);
+  }, [optionMarks, autoExit]);
 
   useEffect(() => {
     refreshTrades();
@@ -38,9 +39,11 @@ export function PaperTradingDrawer({
 
   const stats = calculatePaperTradeStats(trades);
 
-  const handleClose = (tradeId) => {
-    SoundFX.playSuccessChime();
-    const updated = closePaperTrade(tradeId, "MANUAL_PROFIT_TAKE");
+  const handleClose = (trade) => {
+    const pnl = Number(trade.currentPnl) || 0;
+    if (pnl >= 0) SoundFX.playSuccessChime();
+    else SoundFX.playWarningAlert();
+    const updated = closePaperTrade(trade.id, trade.recommendedExit || (pnl >= 0 ? "MANUAL_PROFIT_TAKE" : "MANUAL_STOP_LOSS"));
     setTrades(updated);
   };
 
@@ -98,25 +101,47 @@ export function PaperTradingDrawer({
             </div>
           </div>
 
-          <button
-            onClick={() => {
-              SoundFX.playClick();
-              onClose?.();
-            }}
-            style={{
-              background: T.bg2,
-              border: `1px solid ${T.border}`,
-              color: T.textSecondary,
-              borderRadius: 8,
-              width: 32,
-              height: 32,
-              cursor: "pointer",
-              fontSize: 16,
-              fontWeight: 700,
-            }}
-          >
-            ✕
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              onClick={() => {
+                SoundFX.playClick();
+                setAutoExit(v => !v);
+              }}
+              title="เปิด/ปิดระบบ Auto Take Profit & Auto Stop Loss อัตโนมัติ"
+              style={{
+                background: autoExit ? T.greenDim : T.bg2,
+                border: `1px solid ${autoExit ? T.greenMid : T.border}`,
+                color: autoExit ? T.green : T.textMuted,
+                borderRadius: 8,
+                padding: "5px 10px",
+                cursor: "pointer",
+                fontSize: 11,
+                fontWeight: 700,
+                fontFamily: T.fontSans,
+              }}
+            >
+              {autoExit ? "🤖 AUTO TP/SL: ON" : "🤖 AUTO TP/SL: OFF"}
+            </button>
+            <button
+              onClick={() => {
+                SoundFX.playClick();
+                onClose?.();
+              }}
+              style={{
+                background: T.bg2,
+                border: `1px solid ${T.border}`,
+                color: T.textSecondary,
+                borderRadius: 8,
+                width: 32,
+                height: 32,
+                cursor: "pointer",
+                fontSize: 16,
+                fontWeight: 700,
+              }}
+            >
+              ✕
+            </button>
+          </div>
         </div>
 
         {/* Performance Stats Cards */}
@@ -215,7 +240,11 @@ export function PaperTradingDrawer({
                     </div>
 
                     <div style={{ color: T.textMuted, fontSize: 11, marginTop: 4, fontFamily: T.font }}>
-                      Entry BTC: {fmtUSD(trade.entryBtcPrice, 0)} │ Premium Collected: +{fmtUSD(trade.initialPremiumTotal, 2)}
+                      Entry BTC: {fmtUSD(trade.entryBtcPrice, 0)} │ Premium: +{fmtUSD(trade.initialPremiumTotal, 2)}
+                      {trade.tpTargetDollar != null && ` │ TP: +$${trade.tpTargetDollar}`}
+                      {trade.slLimitDollar != null && ` │ SL: -$${Math.abs(trade.slLimitDollar)}`}
+                      {trade.peakPnlPct > 0 && ` │ Peak: +${trade.peakPnlPct}%`}
+                      {trade.closeReason && ` │ Exit: ${trade.closeReason}`}
                     </div>
                   </div>
 
@@ -226,16 +255,17 @@ export function PaperTradingDrawer({
                       </div>
                       <div style={{ color: pnlColor(pnl), fontSize: 10, fontFamily: T.font, fontWeight: 600 }}>
                         ({pnlPct >= 0 ? "+" : ""}{pnlPct.toFixed(1)}%)
+                        {trade.executablePnl != null && isOpen && ` · Ask ${trade.executablePnl >= 0 ? "+" : ""}$${trade.executablePnl}`}
                       </div>
                     </div>
 
                     {isOpen && (
                       <button
-                        onClick={() => handleClose(trade.id)}
+                        onClick={() => handleClose(trade)}
                         style={{
-                          background: `linear-gradient(135deg, ${T.green}, #00b380)`,
+                          background: pnl >= 0 ? `linear-gradient(135deg, ${T.green}, #00b380)` : `linear-gradient(135deg, ${T.red}, #be123c)`,
                           border: "none",
-                          color: "#05080c",
+                          color: pnl >= 0 ? "#05080c" : "#ffffff",
                           borderRadius: 6,
                           padding: "6px 12px",
                           fontSize: 11,
@@ -244,7 +274,7 @@ export function PaperTradingDrawer({
                           fontFamily: T.fontSans,
                         }}
                       >
-                        CLOSE & TP
+                        {pnl >= 0 ? "CLOSE & TP" : "CUT LOSS"}
                       </button>
                     )}
                   </div>

@@ -16,6 +16,7 @@ import {
 } from "./services/alerts.js";
 import { scanEntryOpportunities, determineOptimalMarketProfile, calculateMaxPain } from "./services/scanner.js";
 import { parseAccountInfo, calculatePortfolioCapacity, calculateDeltaHedge } from "./services/sizing.js";
+import { evaluateStrategyGroups } from "./services/exitEngine.js";
 import { loadPaperTrades } from "./services/paperTrading.js";
 import { SoundFX } from "./services/soundFx.js";
 import { classifyMarketRegime, stabilizeMarketRegime } from "./services/marketRegime.js";
@@ -235,49 +236,6 @@ export default function App() {
           .map(p => mapBinancePosition(p, marksMap.get(p.symbol) || {}));
         setPositions(mappedPositions);
         setConnError(null);
-
-        if (alertPrefs.enabled) {
-          const triggered = checkAlerts(mappedPositions, alertedIdsRef.current, alertPrefs);
-          if (triggered.length > 0) {
-            SoundFX.playWarningAlert();
-          }
-          for (const alert of triggered) {
-            alertedIdsRef.current.add(alert.alertKey);
-            savePersistedAlert(alert.alertKey, ALERT_STORAGE_KEY);
-            const pos = alert.pos;
-            const pct = pos.premium > 0
-              ? ((pos.premium - pos.currentPrice) / pos.premium) * 100 : 0;
-            sendTelegram("warning", {
-              posId: pos.id,
-              posType: pos.type,
-              strike: pos.strike,
-              delta: pos.delta,
-              pnl: pos.pnl,
-              pctProfit: pct.toFixed(0),
-              warningReason: alert.reason,
-              alertLevel: alert.alertLevel,
-              tacticalAction: alert.tacticalAction,
-            });
-          }
-
-          // Portfolio-level risk alerts (Margin ceiling & Net delta)
-          const portAlerts = checkPortfolioAlerts(mappedPositions, parsedAccount || accountInfo, alertedIdsRef.current, alertPrefs);
-          for (const pAlert of portAlerts) {
-            alertedIdsRef.current.add(pAlert.alertKey);
-            savePersistedAlert(pAlert.alertKey, ALERT_STORAGE_KEY);
-            sendTelegram("warning", {
-              posId: pAlert.posId,
-              posType: pAlert.posType,
-              strike: pAlert.posId,
-              delta: pAlert.delta,
-              pnl: pAlert.pnl,
-              pctProfit: pAlert.pctProfit,
-              warningReason: pAlert.reason,
-              alertLevel: pAlert.alertLevel,
-              tacticalAction: pAlert.tacticalAction,
-            });
-          }
-        }
       } else if (posData.error) {
         setConnError(typeof posData.error === "string" ? posData.error : JSON.stringify(posData.error));
       }
@@ -285,6 +243,58 @@ export default function App() {
       // ── Determine Optimal Risk & Yield Profile from Market Regime ────────
       const autoProfile = determineOptimalMarketProfile(updatedMarketContext, parsedAccount, mappedPositions);
       setOptimalProfile(autoProfile);
+
+      if (Array.isArray(posData) && alertPrefs.enabled) {
+        const triggered = checkAlerts(mappedPositions, alertedIdsRef.current, alertPrefs, {
+          btcPrice: currentBtcPrice,
+          optionMarks: Array.isArray(marksData) ? marksData : [],
+          profileKey: autoProfile?.key,
+        });
+        if (triggered.length > 0) {
+          SoundFX.playWarningAlert();
+        }
+        for (const alert of triggered) {
+          alertedIdsRef.current.add(alert.alertKey);
+          savePersistedAlert(alert.alertKey, ALERT_STORAGE_KEY);
+          const pos = alert.pos;
+          const exit = alert.exitPlan || {};
+          sendTelegram("warning", {
+            posId: pos.id,
+            posType: pos.type,
+            strike: pos.strike,
+            delta: pos.delta,
+            pnl: pos.pnl,
+            pctProfit: Number(exit.profitPct ?? alert.pctProfit ?? 0).toFixed(1),
+            entryMark: exit.entryPerUnit,
+            stopMark: exit.stopMarkPerUnit,
+            tp1Mark: exit.tp1MarkPerUnit,
+            tp2Mark: exit.tp2MarkPerUnit,
+            tp1Pct: exit.tp1Pct,
+            tp2Pct: exit.tp2Pct,
+            warningReason: alert.reason,
+            alertLevel: alert.alertLevel,
+            tacticalAction: alert.tacticalAction,
+          });
+        }
+
+        // Portfolio-level risk alerts (Margin ceiling, Daily Loss Stop & Net delta)
+        const portAlerts = checkPortfolioAlerts(mappedPositions, parsedAccount || accountInfo, alertedIdsRef.current, alertPrefs);
+        for (const pAlert of portAlerts) {
+          alertedIdsRef.current.add(pAlert.alertKey);
+          savePersistedAlert(pAlert.alertKey, ALERT_STORAGE_KEY);
+          sendTelegram("warning", {
+            posId: pAlert.posId,
+            posType: pAlert.posType,
+            strike: pAlert.posId,
+            delta: pAlert.delta,
+            pnl: pAlert.pnl,
+            pctProfit: pAlert.pctProfit,
+            warningReason: pAlert.reason,
+            alertLevel: pAlert.alertLevel,
+            tacticalAction: pAlert.tacticalAction,
+          });
+        }
+      }
 
       // ── Scan Entry Opportunities (Adaptive Multi-Strategy with Yield Profile) ─
       if (Array.isArray(marksData) && currentBtcPrice) {
@@ -365,6 +375,10 @@ export default function App() {
   const capacity   = calculatePortfolioCapacity(accountInfo, positions, btcPrice, marketContext, opportunities);
   const maxPain    = useMemo(() => calculateMaxPain(optionMarks, btcPrice), [optionMarks, btcPrice]);
   const deltaHedge = useMemo(() => calculateDeltaHedge(positions, btcPrice), [positions, btcPrice]);
+  const strategySummary = useMemo(
+    () => evaluateStrategyGroups(positions, { btcPrice, profileKey: optimalProfile?.key }),
+    [positions, btcPrice, optimalProfile]
+  );
   const hasPositionData = dataStatus === "live" || dataStatus === "partial";
 
   const tabStyle = (t) => ({
@@ -810,6 +824,60 @@ export default function App() {
                 </div>
               )}
 
+              {strategySummary.packages.length > 0 && (
+                <div style={{ margin: "0 24px 16px", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 10 }}>
+                  {strategySummary.packages.map(pkg => {
+                    const isTpReady = pkg.netCredit > 0 && pkg.netProfitPct >= pkg.tpTargetPct;
+                    const isSpreadDanger = pkg.lossVsMaxRiskPct != null && pkg.lossVsMaxRiskPct >= 50;
+                    const borderCol = isSpreadDanger ? T.red : isTpReady ? T.green : T.border;
+                    return (
+                      <div key={pkg.id} style={{
+                        background: isTpReady ? `linear-gradient(135deg, ${T.greenDim}, ${T.bg2})` : isSpreadDanger ? `linear-gradient(135deg, ${T.redDim}, ${T.bg2})` : T.bg1,
+                        border: `1px solid ${borderCol}`,
+                        borderRadius: 10,
+                        padding: "10px 14px",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}>
+                        <div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span style={{ color: T.textPrimary, fontFamily: T.font, fontWeight: 800, fontSize: 12 }}>
+                              {pkg.strategy.replace(/_/g, " ")} · {pkg.expiry} ({pkg.dte}d)
+                            </span>
+                            {isTpReady && (
+                              <span style={{ background: T.green, color: "#05070a", borderRadius: 4, padding: "1px 6px", fontSize: 9, fontWeight: 900 }}>
+                                🎯 CLOSE PACKAGE TP
+                              </span>
+                            )}
+                            {isSpreadDanger && (
+                              <span style={{ background: T.red, color: "#fff", borderRadius: 4, padding: "1px 6px", fontSize: 9, fontWeight: 900 }}>
+                                🚨 SPREAD STOP
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ color: T.textMuted, fontSize: 10.5, fontFamily: T.font, marginTop: 3 }}>
+                            Net Credit: +${pkg.netCredit} · Net Δ: {pkg.netDelta > 0 ? "+" : ""}{pkg.netDelta}
+                            {pkg.definedMaxRisk != null ? ` · Max Risk: $${pkg.definedMaxRisk}` : ""}
+                            {` · Target TP: ${pkg.tpTargetPct}%`}
+                          </div>
+                        </div>
+                        <div style={{ textAlign: "right" }}>
+                          <div style={{ color: pnlColor(pkg.netPnl), fontFamily: T.font, fontSize: 14, fontWeight: 900 }}>
+                            {pkg.netPnl >= 0 ? "+" : ""}{fmtUSD(pkg.netPnl, 2)}
+                          </div>
+                          <div style={{ color: pnlColor(pkg.netPnl), fontFamily: T.font, fontSize: 10, fontWeight: 700 }}>
+                            {pkg.netProfitPct >= 0 ? "+" : ""}{pkg.netProfitPct}% of Credit
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               <div style={{ overflowX: "auto", WebkitOverflowScrolling: "touch" }}>
                 <div
                   className="positions-header-desktop"
@@ -828,6 +896,9 @@ export default function App() {
                     <PositionRow
                       key={pos.id}
                       pos={pos}
+                      btcPrice={btcPrice}
+                      optionMarks={optionMarks}
+                      profileKey={optimalProfile?.key}
                       onAnalyze={setAnalyzing}
                       onOpenPayoff={(setup) => setPayoffSetup(setup)}
                     />

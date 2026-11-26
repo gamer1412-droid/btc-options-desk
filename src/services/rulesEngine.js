@@ -7,6 +7,7 @@
 import { STRATEGY_CONFIG } from "../config/strategyConfig.js";
 import { classifyMarketRegime } from "./marketRegime.js";
 import { getHistoryStats } from "./ivHistory.js";
+import { classifyPositionState as classifyExitState } from "./exitEngine.js";
 
 /**
  * Evaluates an entry opportunity against strategy rules according to its strategy type.
@@ -691,46 +692,5 @@ export function getSizingBreakdown(result) {
 }
 
 export function classifyPositionState(pos) {
-  const cfg = STRATEGY_CONFIG;
-  const absDelta = Math.abs(pos.delta || 0);
-  const dte = pos.dte ?? 999;
-  const pnl = pos.pnl || 0;
-  const premium = pos.premium || 0;
-  const rollCount = pos.rollCount || 0;
-
-  // 1. Hard Stop Exit
-  if (premium > 0 && pnl < 0 && Math.abs(pnl) >= premium * cfg.exit.hardStopLossMultiplier) {
-    return { state: "EXIT", level: "danger", label: "🚨 HARD STOP LOSS (Loss >= 2x Premium)" };
-  }
-
-  // 2. DTE Exit
-  if (dte <= cfg.exit.dteStop) {
-    return { state: "EXIT", level: "danger", label: `⏰ DTE EXIT (เหลือ ${dte} วัน ห้ามถือข้าม Expiry)` };
-  }
-
-  // 3. Take Profit
-  const profitPct = premium > 0 ? ((premium - pos.currentPrice) / premium) * 100 : 0;
-  if (profitPct >= cfg.exit.mainTpPct) {
-    return { state: "EXIT", level: "success", label: `🎯 TAKE PROFIT (กำไร ${profitPct.toFixed(0)}% >= ${cfg.exit.mainTpPct}%)` };
-  }
-
-  // 4. Delta >= actionDelta (Action Level)
-  if (absDelta >= cfg.defense.actionDelta) {
-    if (rollCount < cfg.roll.maxRollsPerPosition) {
-      return { state: "ROLL_PENDING", level: "danger", label: `🚨 ACTION REQUIRED (Delta ${absDelta.toFixed(2)} >= ${cfg.defense.actionDelta} — Close / Roll 1 ครั้ง)` };
-    }
-    return { state: "EXIT", level: "danger", label: `🚨 HARD CLOSE (Delta ${absDelta.toFixed(2)} >= ${cfg.defense.actionDelta} — ใช้สิทธิ์ Roll ไปแล้ว)` };
-  }
-
-  // 5. Delta >= strongWarningDelta (Defensive Mode)
-  if (absDelta >= cfg.defense.strongWarningDelta) {
-    return { state: "DEFENSIVE", level: "danger", label: `⚠️ DEFENSIVE MODE (Delta ${absDelta.toFixed(2)} >= ${cfg.defense.strongWarningDelta} — เตรียม Close / Roll)` };
-  }
-
-  // 6. Delta >= warningDelta (Warning)
-  if (absDelta >= cfg.defense.warningDelta) {
-    return { state: "WARNING", level: "warning", label: `⚠️ WARNING (Delta ${absDelta.toFixed(2)} >= ${cfg.defense.warningDelta} — เฝ้าระวัง)` };
-  }
-
-  return { state: "NORMAL", level: "healthy", label: "✅ NORMAL (อยู่ในเกณฑ์ปกติ)" };
+  return classifyExitState(pos);
 }

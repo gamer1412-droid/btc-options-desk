@@ -108,13 +108,37 @@ export const STRATEGY_CONFIG = {
     hardLimit: 0.25,
   },
 
-  // 8. Dynamic Take Profit Rules
+  // 8. Layered Exit Rules (Take Profit + Stop Loss)
+  // TP1 = close half and move stop to breakeven. TP2 = close the rest.
+  // Stop multiples are measured against the credit received, not the option mark.
   exit: {
-    mainTpPct: 35,          // 35% of original premium -> CLOSE & Rotate (หมุนเร็ว)
-    quickTpPct: 30,         // 30% within <= 4 calendar days -> CLOSE
+    mainTpPct: 35,          // full take-profit target (% of original premium)
+    tp1Pct: 25,             // partial take-profit target
+    tp1ClosePct: 50,        // close 50% at TP1, keep 50% as runner
+    quickTpPct: 30,         // 30% within <= 4 calendar days -> CLOSE ALL
     quickTpDays: 4,
     dteStop: 2,
+    dteReview: 4,
     hardStopLossMultiplier: 2.0,
+    stopLossMultipleByStrategy: {
+      SHORT_PUT: 1.5,
+      SHORT_CALL: 1.5,
+      SKEWED_STRANGLE: 2.0,
+      STRANGLE: 2.0,
+      IRON_CONDOR: 1.0,
+      SINGLE: 2.0,
+    },
+    condorMaxRiskStopPct: 50,   // Iron Condor: never risk more than 50% of max defined risk
+    longStopLossPct: 50,        // Long options: stop at -50% of premium paid
+    minRemainingPremiumPct: 15, // Close when only 15% of credit is left (85% captured)
+    moveStopToBreakeven: true,
+    trailingArmPct: 25,         // Arm trailing profit lock once profit >= 25%
+    trailingPullbackPct: 12,    // Trigger trailing TP if profit pulls back >= 12 pts from peak
+    breakevenArmPct: 20,        // Protect trades that reached >= 20% from turning red
+    breakevenFloorPct: 3,       // Trigger breakeven stop if profit drops to <= 3%
+    tightStopDteThreshold: 5,   // Gamma zone: tighten SL when DTE <= 5 days
+    tightStopLossMultiplier: 1.5,// Max 1.5x premium in Gamma zone
+    nearStrikeBufferPct: 2.0,   // Warn when spot is within 2% of short strike
   },
 
   // 9. Delta Defense & Strike Breach

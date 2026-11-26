@@ -1,38 +1,16 @@
 // api/cron.js — 24/7 Automated Serverless Alert Engine & Portfolio Health Checker
 // Runs periodically via Vercel Cron or direct trigger.
 
-import crypto from "crypto";
 import { requireCronAuth } from "../lib/security.js";
 import { claimAlert } from "../lib/alertState.js";
 import { buildMarketIndicators, calculateHistoricalVolRank } from "../lib/marketIndicators.js";
+import { signedGet, BINANCE_OPTIONS_BASE, BINANCE_SPOT_BASE } from "../lib/binancePrivate.js";
 import { classifyMarketRegime } from "../src/services/marketRegime.js";
 import { scanEntryOpportunities, determineOptimalMarketProfile } from "../src/services/scanner.js";
 import { evaluateEntryRules } from "../src/services/rulesEngine.js";
 import { checkAlerts, checkPortfolioAlerts, DEFAULT_ALERT_PREFERENCES } from "../src/services/alerts.js";
 import { parseAccountInfo } from "../src/services/sizing.js";
-
-const BINANCE_OPTIONS_BASE = "https://eapi.binance.com";
-const BINANCE_SPOT_BASE = "https://api.binance.com";
-
-function sign(queryString, secret) {
-  return crypto.createHmac("sha256", secret).update(queryString).digest("hex");
-}
-
-async function signedGet(base, path, params, apiKey, apiSecret) {
-  const timestamp = Date.now();
-  const query = new URLSearchParams({ ...params, timestamp, recvWindow: 60000 }).toString();
-  const signature = sign(query, apiSecret);
-  const url = `${base}${path}?${query}&signature=${signature}`;
-
-  const res = await fetch(url, {
-    headers: { "X-MBX-APIKEY": apiKey },
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Binance API error ${res.status}: ${body}`);
-  }
-  return res.json();
-}
+import { mapBinancePosition } from "../src/services/binance.js";
 
 export async function sendTelegramMessage(type, data) {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
@@ -76,19 +54,27 @@ ${d.criticalCount > 0 ? `🚨 *ต้องตรวจสอบ:* มี ${d.cr
 _ระบบสรุปข้อมูลอัตโนมัติ 24/7_`;
   } else if (type === "warning") {
     const d = data || {};
-    const isStopLoss = d.warningReason?.includes("STOP");
-    const isTP = d.warningReason?.includes("TAKE PROFIT") || d.alertLevel === "TAKE_PROFIT" || Number(d.pctProfit) >= 35;
+    const isPartialTp = d.alertLevel === "TAKE_PROFIT_PARTIAL";
+    const isTP = !isPartialTp && (d.alertLevel === "TAKE_PROFIT" || d.warningReason?.includes("TAKE PROFIT"));
+    const isStopLoss = d.alertLevel === "CRITICAL" && d.warningReason?.includes("STOP");
     const isDteExit = d.warningReason?.includes("DTE EXIT");
     const isCritical = d.alertLevel === "CRITICAL";
-    const emoji = isTP ? "🎯" : isDteExit ? "⏰" : (isStopLoss || isCritical) ? "🚨" : "⚠️";
-    const headerTitle = isTP ? "TAKE PROFIT TARGET" : isDteExit ? "DTE EXPIRY EXIT" : (isStopLoss || isCritical) ? "CRITICAL RISK DEFENSE" : "DEFENSIVE REVIEW";
+    const emoji = isPartialTp || isTP ? "🎯" : isDteExit ? "⏰" : (isStopLoss || isCritical) ? "🚨" : "⚠️";
+    const headerTitle = isPartialTp ? "TAKE PARTIAL PROFIT" : isTP ? "TAKE PROFIT TARGET" : isDteExit ? "DTE EXPIRY EXIT" : (isStopLoss || isCritical) ? "CRITICAL RISK DEFENSE" : "DEFENSIVE REVIEW";
+    const pnlLabel = Number(d.pnl) >= 0 ? "Profit" : "Loss";
+    const exitLevels = [
+      d.entryMark != null ? `📍 *Entry Mark:* $${Number(d.entryMark).toFixed(1)}` : null,
+      d.stopMark != null ? `🛑 *Stop Mark:* $${Number(d.stopMark).toFixed(1)}` : null,
+      d.tp1Mark != null ? `🎯 *TP1:* $${Number(d.tp1Mark).toFixed(1)}${d.tp1Pct != null ? ` (${d.tp1Pct}%)` : ""}` : null,
+      d.tp2Mark != null ? `🏁 *TP2:* $${Number(d.tp2Mark).toFixed(1)}${d.tp2Pct != null ? ` (${d.tp2Pct}%)` : ""}` : null,
+    ].filter(Boolean).join("\n");
 
     message = `${emoji} *${headerTitle} — ${d.posType || "OPTION"}*
 ━━━━━━━━━━━━━━━━━━━━━
 📍 *Contract:* \`${d.posId || d.strike}\`
 📐 *Current Delta:* \`${d.delta}\` ${Math.abs(d.delta || 0) >= 0.4 ? "🔴" : "🟡"}
-💰 *Current P&L:* ${d.pnl >= 0 ? "+" : ""}$${d.pnl} (${d.pctProfit}% profit)
-
+💰 *Current P&L:* ${Number(d.pnl) >= 0 ? "+" : ""}$${d.pnl} (${d.pctProfit}% ${pnlLabel})
+${exitLevels ? `\n${exitLevels}\n` : ""}
 ⚠️ *Status:*
 ${d.warningReason}
 
@@ -255,47 +241,7 @@ export default async function handler(req, res) {
         if (Array.isArray(rawPositions)) {
           positions = rawPositions
             .filter(p => Number(p.quantity || p.positionAmount) !== 0)
-            .map(p => {
-              const mark = marksMap.get(p.symbol) || {};
-              const parts = p.symbol?.split("-") ?? [];
-              const strike = Number(p.strikePrice) || Number(parts[2]) || 0;
-              const optType = parts[3] === "C" ? "Call" : parts[3] === "P" ? "Put" : "Option";
-              const side = (p.side === "SELL" || Number(p.quantity) < 0 || p.positionSide === "SHORT") ? "Short" : "Long";
-              const qty = Math.abs(Number(p.quantity) || Number(p.positionAmount) || 0);
-              const entryPrice = Math.abs(Number(p.entryPrice) || 0);
-              const markPrice = Math.abs(Number(p.markPrice) || Number(mark.markPrice) || entryPrice);
-              const premium = Math.round(entryPrice * qty * 100) / 100;
-              const currentPrice = Math.round(markPrice * qty * 100) / 100;
-              const delta = Number(p.delta ?? mark.delta ?? 0);
-              const theta = Number(p.theta ?? mark.theta ?? 0);
-              const gamma = Number(p.gamma ?? mark.gamma ?? 0);
-              let expMs = Number(p.expiryDate) || 0;
-              if (!expMs && parts[1]?.length === 6) {
-                const y = 2000 + Number(parts[1].slice(0, 2));
-                const m = Number(parts[1].slice(2, 4));
-                const d = Number(parts[1].slice(4, 6));
-                expMs = Date.UTC(y, m - 1, d, 8, 0, 0);
-              }
-              const dte = expMs > 0 ? Math.max(0, Math.ceil((expMs - Date.now()) / 86400000)) : 0;
-              const rawPnl = p.unrealizedPNL ?? p.unrealizedPnL;
-              const pnl = rawPnl != null ? Math.round(Number(rawPnl) * 100) / 100 : Math.round((side === "Short" ? premium - currentPrice : currentPrice - premium) * 100) / 100;
-
-              return {
-                id: p.symbol,
-                type: `${side} ${optType}`,
-                strike,
-                dte,
-                delta,
-                theta,
-                gamma,
-                premium,
-                currentPrice,
-                pnl,
-                size: qty,
-                positionDelta: delta * qty * (side === "Short" ? -1 : 1),
-                positionGamma: gamma * qty * (side === "Short" ? -1 : 1),
-              };
-            });
+            .map(p => mapBinancePosition(p, marksMap.get(p.symbol) || {}));
         }
       } catch (ePos) {
         results.errors.push(`Position fetch error: ${ePos.message}`);
@@ -352,12 +298,17 @@ export default async function handler(req, res) {
     }
 
     // 4. Evaluate Positions & Portfolio for Critical Risk / Take Profit
+    const cronProfile = determineOptimalMarketProfile({ ...marketContext, regime: marketRegime }, accountInfo, positions);
     const serverPositionAlerts = alertsEnabled
-      ? checkAlerts(positions, new Set(), DEFAULT_ALERT_PREFERENCES)
+      ? checkAlerts(positions, new Set(), DEFAULT_ALERT_PREFERENCES, {
+          btcPrice: currentBtcPrice,
+          optionMarks: marksData,
+          profileKey: cronProfile?.key,
+        })
       : [];
     for (const alert of serverPositionAlerts) {
       const pos = alert.pos;
-      const pct = pos.premium > 0 ? ((pos.premium - pos.currentPrice) / pos.premium) * 100 : 0;
+      const exit = alert.exitPlan || {};
       const alertStateKey = `position:${alert.alertKey}`;
       const shouldSend = await claimAlert(alertStateKey, 8 * 60 * 60);
       if (!shouldSend) continue;
@@ -367,7 +318,13 @@ export default async function handler(req, res) {
         strike: pos.strike,
         delta: pos.delta,
         pnl: pos.pnl,
-        pctProfit: pct.toFixed(0),
+        pctProfit: Number(exit.profitPct ?? alert.pctProfit ?? 0).toFixed(1),
+        entryMark: exit.entryPerUnit,
+        stopMark: exit.stopMarkPerUnit,
+        tp1Mark: exit.tp1MarkPerUnit,
+        tp2Mark: exit.tp2MarkPerUnit,
+        tp1Pct: exit.tp1Pct,
+        tp2Pct: exit.tp2Pct,
         warningReason: alert.reason,
         alertLevel: alert.alertLevel,
         tacticalAction: alert.tacticalAction,

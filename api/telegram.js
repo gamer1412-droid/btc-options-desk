@@ -11,6 +11,17 @@
 //    APP_URL            = https://your-desk-url.vercel.app (Optional)
 
 import { enforceRateLimit } from "../lib/security.js";
+import { fetchBinanceSnapshot } from "../lib/binancePrivate.js";
+import { calculateDeltaHedge } from "../src/services/sizing.js";
+import { evaluateExit } from "../src/services/exitEngine.js";
+
+const fmtUsd = (value, digits = 0) => {
+  const n = Number(value) || 0;
+  return `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString(undefined, {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })}`;
+};
 
 export default async function handler(req, res) {
   const allowedOrigin = process.env.ALLOWED_ORIGIN ?? "*";
@@ -66,35 +77,84 @@ export default async function handler(req, res) {
 _พิมพ์คำถามหรือคำสั่งที่ต้องการคุยกับ AI ได้ทันทีครับ_`;
     } else if (cmd === "/status" || cmd === "/pnl") {
       try {
-        const spotRes = await fetch("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT");
+        const [spotRes, snapshot] = await Promise.all([
+          fetch("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT"),
+          fetchBinanceSnapshot(),
+        ]);
         const spotData = await spotRes.json();
         const btcPrice = parseFloat(spotData.price);
 
-        replyText = `📊 *PORTFOLIO STATUS SUMMARY*
+        if (!snapshot.available) {
+          replyText = `📊 *PORTFOLIO STATUS SUMMARY*
 ━━━━━━━━━━━━━━━━━━━━━
-₿ *BTC Spot:* $${btcPrice.toLocaleString()} USD
-🔗 *Desk URL:* [คลิกเปิด Dashboard](${appUrl})
+₿ *BTC Spot:* ${fmtUsd(btcPrice)}
+⚠️ *Binance:* ยังไม่เชื่อมต่อ
+${snapshot.reason}
 
-✨ _ระบบเชื่อมต่อเรียบร้อย หากต้องการรายละเอียด Greek หรือ PnL เฉพาะทาง กรุณาเปิด Dashboard หรือพิมพ์ /risk เพื่อคำนวณการป้องกันความเสี่ยง_`;
+🔗 *Desk URL:* [คลิกเปิด Dashboard](${appUrl})`;
+        } else {
+          const { positions, account } = snapshot;
+          const totalPnl = positions.reduce((s, p) => s + (Number(p.pnl) || 0), 0);
+          const totalTheta = positions.reduce((s, p) => s + (Math.abs(Number(p.theta) || 0) * (Number(p.size) || 0)), 0);
+          const minDte = positions.length ? Math.min(...positions.map(p => Number(p.dte) || 0)) : 0;
+          const rows = positions.slice(0, 8).map(p => {
+            const exit = evaluateExit(p, { btcPrice });
+            return `• \`${p.type}\` $${Number(p.strike).toLocaleString()} (${p.dte}d) — ${Number(p.pnl) >= 0 ? "+" : ""}${fmtUsd(p.pnl, 2)} (${exit.profitPct >= 0 ? "+" : ""}${exit.profitPct.toFixed(1)}%)\n  ${exit.label}`;
+          }).join("\n");
+
+          replyText = `📊 *PORTFOLIO STATUS SUMMARY*
+━━━━━━━━━━━━━━━━━━━━━
+₿ *BTC Spot:* ${fmtUsd(btcPrice)}
+💼 *Equity:* ${fmtUsd(account?.equity)} · *Available:* ${fmtUsd(account?.availableBalance)}
+📉 *Margin Used:* ${fmtUsd(account?.marginUsed)} (${account?.marginPct ?? 0}%)
+💰 *Unrealized P&L:* ${totalPnl >= 0 ? "+" : ""}${fmtUsd(totalPnl, 2)}
+🌅 *Theta Income:* +${fmtUsd(totalTheta, 2)} / day
+⏳ *Positions:* ${positions.length} · *Min DTE:* ${minDte}d
+
+${rows || "_ไม่มีสถานะเปิดอยู่_"}
+
+🔗 *Desk URL:* [คลิกเปิด Dashboard](${appUrl})`;
+        }
       } catch (e) {
-        replyText = `⚠️ เกิดข้อผิดพลาดในการดึงข้อมูลราคา: ${e.message}`;
+        replyText = `⚠️ เกิดข้อผิดพลาดในการดึงข้อมูลพอร์ต: ${e.message}`;
       }
     } else if (cmd === "/risk" || cmd === "/hedge") {
       try {
-        const spotRes = await fetch("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT");
+        const [spotRes, snapshot] = await Promise.all([
+          fetch("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT"),
+          fetchBinanceSnapshot(),
+        ]);
         const spotData = await spotRes.json();
         const btcPrice = parseFloat(spotData.price);
 
-        replyText = `🛡️ *RISK & DELTA HEDGING MONITOR*
+        if (!snapshot.available) {
+          replyText = `🛡️ *RISK & DELTA HEDGING MONITOR*
 ━━━━━━━━━━━━━━━━━━━━━
-₿ *BTC Spot:* $${btcPrice.toLocaleString()} USD
+₿ *BTC Spot:* ${fmtUsd(btcPrice)}
+⚠️ *Binance:* ยังไม่เชื่อมต่อ
+${snapshot.reason}
 
-📐 *คำแนะนำการบริหาร Delta:*
-• หากพอร์ตมี Net Delta เป็นบวกมาก (> +0.18): แนะนำเปิด SHORT BTCUSDT Perp เพื่อชดเชย
-• หากพอร์ตมี Net Delta เป็นลบมาก (< -0.18): แนะนำเปิด LONG BTCUSDT Perp เพื่อชดเชย
-• เกณฑ์เฝ้าระวัง: Hard Limit Delta อยู่ที่ ±0.25
+💡 ตั้งค่า API key ใน Vercel เพื่อให้บอทอ่าน Net Delta และ Stop Mark จริงได้`;
+        } else {
+          const { positions, account } = snapshot;
+          const hedge = calculateDeltaHedge(positions, btcPrice);
+          const critical = [];
+          for (const p of positions) {
+            const exit = evaluateExit(p, { btcPrice });
+            if (["HARD_STOP", "DTE_EXIT", "STRIKE_BREACH", "ROLL_PENDING", "DELTA_EXIT", "DEFENSIVE"].includes(exit.state)) {
+              critical.push(`• \`${p.type}\` $${Number(p.strike).toLocaleString()} (${p.dte}d)\n  ${exit.label}\n  🛑 Stop ${exit.stopMarkPerUnit != null ? fmtUsd(exit.stopMarkPerUnit, 1) : "-"} · 🎯 TP1 ${exit.tp1MarkPerUnit != null ? fmtUsd(exit.tp1MarkPerUnit, 1) : "-"} · 🏁 TP2 ${exit.tp2MarkPerUnit != null ? fmtUsd(exit.tp2MarkPerUnit, 1) : "-"}`);
+            }
+          }
 
-💡 _ระบบตรวจจับความเสี่ยงอัตโนมัติและจะส่ง Alert เตือนทันทีเมื่อสัญญาใดชน Stop 2x หรือ Delta ทะลุ Action Level_`;
+          replyText = `🛡️ *RISK & DELTA HEDGING MONITOR*
+━━━━━━━━━━━━━━━━━━━━━
+₿ *BTC Spot:* ${fmtUsd(btcPrice)}
+📐 *Net Delta:* \`${hedge.netDelta}\` (${hedge.urgency})
+🧭 *Hedge:* ${["NEUTRAL", "NONE"].includes(hedge.hedgeAction) ? "ไม่ต้อง Hedge" : `${hedge.hedgeAction} ${hedge.hedgeQtyBtc} BTC Perp (${fmtUsd(hedge.hedgeNotionalUsd)})`}
+📉 *Margin:* ${account?.marginPct ?? 0}% ของ Equity (${fmtUsd(account?.marginUsed)} / ${fmtUsd(account?.equity)})
+
+${critical.length ? `🚨 *ต้องจัดการ:*\n${critical.join("\n")}` : "✅ ทุกสถานะอยู่ในกรอบ Stop / TP ตามแผน"}`;
+        }
       } catch (e) {
         replyText = `⚠️ เกิดข้อผิดพลาด: ${e.message}`;
       }
@@ -146,10 +206,10 @@ _พิมพ์คำถามหรือคำสั่งที่ต้อ�
           }
 
           const systemPrompt = `You are the Lead Institutional BTC Options Desk Analyst for a systematic trading team.
-Desk Trading Rules v3.0:
+Desk Trading Rules v3.1:
 - Primary strategies: Short Strangle (30-45 DTE, Delta 0.15-0.20), Iron Condor (defined-risk), Short Put (Delta 0.15-0.25).
-- Profit Target: Take Profit at 35% of initial premium (or 30% in first 4 days).
-- Stop-Loss: Hard Stop at 2x initial premium or when Delta hits 0.52.
+- Profit Target: TP1 at 25% (close half, move stop to breakeven), TP2 at 35% of initial premium, or Quick TP 30% within the first 4 days.
+- Stop-Loss: Strategy stop 1.5x credit for Short Put/Call, 2x credit for Strangle, 1x credit or 50% of max risk for Iron Condor. Tighten to 1.5x when DTE <= 5. Delta defensive levels: warning 0.38, defensive 0.52, action 0.65.
 - Time Exit: Close position when DTE <= 2 days to avoid pin risk.
 - Portfolio Capacity: 35% margin limit ceiling.
 - Live Market Context: BTC Spot Price = ${currentBtc ? `$${currentBtc.toLocaleString()}` : "N/A"}, Deribit 30D DVOL = ${dvolVal ? `${dvolVal.toFixed(1)}%` : "N/A"}.
@@ -252,19 +312,27 @@ _ระบบสรุปข้อมูลอัตโนมัติประ�
   // ─── Position Defense & Risk Alert ───────────────────────────────────────────
   else if (type === "warning") {
     const d = data || {};
-    const isStopLoss = d.warningReason?.includes("STOP");
-    const isTP = d.warningReason?.includes("TAKE PROFIT") || d.alertLevel === "TAKE_PROFIT" || Number(d.pctProfit) >= 35;
+    const isPartialTp = d.alertLevel === "TAKE_PROFIT_PARTIAL";
+    const isTP = !isPartialTp && (d.alertLevel === "TAKE_PROFIT" || d.warningReason?.includes("TAKE PROFIT"));
+    const isStopLoss = d.alertLevel === "CRITICAL" && d.warningReason?.includes("STOP");
     const isDteExit = d.warningReason?.includes("DTE EXIT");
     const isCritical = d.alertLevel === "CRITICAL";
-    const emoji = isTP ? "🎯" : isDteExit ? "⏰" : (isStopLoss || isCritical) ? "🚨" : "⚠️";
-    const headerTitle = isTP ? "TAKE PROFIT TARGET" : isDteExit ? "DTE EXPIRY EXIT" : (isStopLoss || isCritical) ? "CRITICAL RISK DEFENSE" : "DEFENSIVE REVIEW";
+    const emoji = isPartialTp || isTP ? "🎯" : isDteExit ? "⏰" : (isStopLoss || isCritical) ? "🚨" : "⚠️";
+    const headerTitle = isPartialTp ? "TAKE PARTIAL PROFIT" : isTP ? "TAKE PROFIT TARGET" : isDteExit ? "DTE EXPIRY EXIT" : (isStopLoss || isCritical) ? "CRITICAL RISK DEFENSE" : "DEFENSIVE REVIEW";
+    const pnlLabel = Number(d.pnl) >= 0 ? "Profit" : "Loss";
+    const exitLevels = [
+      d.entryMark != null ? `📍 *Entry Mark:* $${Number(d.entryMark).toFixed(1)}` : null,
+      d.stopMark != null ? `🛑 *Stop Mark:* $${Number(d.stopMark).toFixed(1)}` : null,
+      d.tp1Mark != null ? `🎯 *TP1:* $${Number(d.tp1Mark).toFixed(1)}${d.tp1Pct != null ? ` (${d.tp1Pct}%)` : ""}` : null,
+      d.tp2Mark != null ? `🏁 *TP2:* $${Number(d.tp2Mark).toFixed(1)}${d.tp2Pct != null ? ` (${d.tp2Pct}%)` : ""}` : null,
+    ].filter(Boolean).join("\n");
 
     message = `${emoji} *${headerTitle} — ${d.posType || "OPTION"}*
 ━━━━━━━━━━━━━━━━━━━━━
 📍 *Contract:* \`${d.posId || d.strike}\`
 📐 *Current Delta:* \`${d.delta}\` ${Math.abs(d.delta || 0) >= 0.4 ? "🔴" : "🟡"}
-💰 *Current P&L:* ${d.pnl >= 0 ? "+" : ""}$${d.pnl} (${d.pctProfit}% profit)
-
+💰 *Current P&L:* ${Number(d.pnl) >= 0 ? "+" : ""}$${d.pnl} (${d.pctProfit}% ${pnlLabel})
+${exitLevels ? `\n${exitLevels}\n` : ""}
 ⚠️ *Status:*
 ${d.warningReason}
 

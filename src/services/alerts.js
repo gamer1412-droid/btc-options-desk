@@ -1,18 +1,26 @@
 import { STRATEGY_CONFIG } from "../config/strategyConfig.js";
 import { evaluateEntryRules } from "./rulesEngine.js";
+import {
+  evaluateExit,
+  evaluateStrategyGroups,
+  findBestRollTarget,
+} from "./exitEngine.js";
 
 const ALERT_STORAGE_KEY = "btc_options_desk_alerted_positions_v2";
 const ENTRY_STORAGE_KEY = "btc_options_desk_alerted_entries_v2";
 const ALERT_PREFS_KEY   = "btc_options_desk_alert_preferences_v1";
+const POS_TRACKER_KEY   = "btc_options_desk_position_tracker_v1";
 const ALERT_COOLDOWN_MS = 8 * 60 * 60 * 1000; // 8 hours cooldown per alert state level
 
 export const DEFAULT_ALERT_PREFERENCES = {
   enabled: true,
-  criticalDefense: true, // Stop Loss (2x), Delta >= 0.65, DTE <= 2
-  warningDefense: true,  // Delta >= 0.35, Delta >= 0.50
-  takeProfit: true,      // Profit reaches the configured main TP target
-  entrySignals: true,    // High quality entry scanner signals
-  dailyBriefing: true,   // Daily portfolio briefing digest
+  criticalDefense: true,     // Stop Loss, Delta >= 0.65, DTE <= 2, Strike Breach
+  warningDefense: true,      // Delta >= 0.38, Delta >= 0.52, Near Strike, DTE <= 4
+  takeProfit: true,          // Quick TP, TP1 partial (25%), TP2 full (35%/profile)
+  trailingTp: true,          // Trailing Profit Lock & Breakeven Stop
+  strategyGroupAlerts: true, // Combined Strangle / Iron Condor package TP & SL
+  entrySignals: true,        // High quality entry scanner signals
+  dailyBriefing: true,       // Daily portfolio briefing digest
 };
 
 // ─── Preferences Helpers ──────────────────────────────────────────────────────
@@ -78,7 +86,72 @@ export function clearPersistedAlerts() {
   }
 }
 
-export { ALERT_STORAGE_KEY, ENTRY_STORAGE_KEY, ALERT_PREFS_KEY };
+// ─── Position Peak Profit & Age Tracker ──────────────────────────────────────
+// Tracks peakProfitPct (for Trailing TP / Breakeven Stop) and firstSeenAt
+// (for Quick TP <= 4 days when Binance position payload omits openTime).
+export function syncPositionTracker(positions = []) {
+  const result = new Map();
+  if (!Array.isArray(positions) || positions.length === 0) return result;
+
+  let stored = {};
+  const hasStorage = typeof localStorage !== "undefined";
+  if (hasStorage) {
+    try {
+      stored = JSON.parse(localStorage.getItem(POS_TRACKER_KEY) || "{}") || {};
+    } catch {
+      stored = {};
+    }
+  }
+
+  const now = Date.now();
+  const activeIds = new Set(positions.map(p => p.id).filter(Boolean));
+  const nextStored = {};
+
+  for (const pos of positions) {
+    if (!pos?.id) continue;
+    const prev = stored[pos.id] || {};
+    const hasExplicitOpenTime = pos.openTime != null && Number.isFinite(Number(pos.openTime));
+    const hasPriorSeen = prev.firstSeenAt != null && Number.isFinite(Number(prev.firstSeenAt));
+    const firstSeenAt = hasExplicitOpenTime ? pos.openTime : (prev.firstSeenAt || now);
+    const profitPct = pos.premium > 0
+      ? ((Number(pos.pnl) || 0) / pos.premium) * 100
+      : 0;
+    const prevPeak = Number.isFinite(Number(prev.peakProfitPct)) ? Number(prev.peakProfitPct) : profitPct;
+    const peakProfitPct = Math.max(prevPeak, profitPct);
+    const daysHeld = pos.daysHeld != null
+      ? pos.daysHeld
+      : (hasExplicitOpenTime || (hasStorage && hasPriorSeen))
+        ? Math.max(0, (now - firstSeenAt) / 86400000)
+        : null;
+
+    const entry = {
+      firstSeenAt,
+      peakProfitPct: Math.round(peakProfitPct * 10) / 10,
+      daysHeld: daysHeld != null ? Math.round(daysHeld * 10) / 10 : null,
+    };
+    nextStored[pos.id] = entry;
+    result.set(pos.id, entry);
+  }
+
+  // Keep only active positions (plus retain recent entries for 12h in case of brief API glitch)
+  for (const [id, val] of Object.entries(stored)) {
+    if (!activeIds.has(id) && val?.firstSeenAt && (now - val.firstSeenAt) < 12 * 3600 * 1000) {
+      nextStored[id] = val;
+    }
+  }
+
+  if (hasStorage) {
+    try {
+      localStorage.setItem(POS_TRACKER_KEY, JSON.stringify(nextStored));
+    } catch {
+      // ignore
+    }
+  }
+
+  return result;
+}
+
+export { ALERT_STORAGE_KEY, ENTRY_STORAGE_KEY, ALERT_PREFS_KEY, POS_TRACKER_KEY };
 
 // ─── Telegram sender ──────────────────────────────────────────────────────────
 export async function sendTelegram(type, data = {}) {
@@ -97,107 +170,230 @@ export async function sendTelegram(type, data = {}) {
   }
 }
 
-// ─── Alert criteria v2.5 (State-Aware Severity Escalation) ─────────────────────
-// Evaluates active positions against Defense, TP, Stop Loss, and DTE rules.
-// Uses composite keys (pos.id + "::" + level) to prevent minor warnings from blocking critical alerts!
-export function checkAlerts(positions, alertedIds, prefs = DEFAULT_ALERT_PREFERENCES) {
-  const cfg = STRATEGY_CONFIG;
+// ─── Alert criteria v3.2 (Layered + Strategy-Grouped + Trailing TP/SL) ───────
+// Evaluates active positions against Hard/Tight Stop Loss, TP1/TP2/Quick TP,
+// Trailing Profit Lock, Breakeven Stop, Strike Breach, DTE, and Delta Defense.
+export function checkAlerts(positions, alertedIds, prefs = DEFAULT_ALERT_PREFERENCES, context = {}) {
   const newAlerts = [];
+  if (!prefs.enabled || !Array.isArray(positions) || positions.length === 0) return newAlerts;
 
-  if (!prefs.enabled) return newAlerts;
+  const trackerMap = context.trackerMap || syncPositionTracker(positions);
+  const { packages, groupAlerts } = evaluateStrategyGroups(positions, context);
+  const protectedWingIds = new Set();
+  for (const pkg of packages) {
+    for (const wid of pkg.longWingIds) protectedWingIds.add(wid);
+  }
+
+  // Emit package-level alerts first (Iron Condor / Strangle / Credit Spread)
+  const packageAlertedLegIds = new Set();
+  if (prefs.strategyGroupAlerts !== false) {
+    for (const gAlert of groupAlerts) {
+      if (gAlert.alertLevel === "TAKE_PROFIT" && !prefs.takeProfit) continue;
+      if (gAlert.alertLevel === "CRITICAL" && !prefs.criticalDefense) continue;
+      if (alertedIds.has(gAlert.alertKey)) continue;
+
+      const pkg = gAlert.pkg;
+      for (const legId of pkg.legIds) packageAlertedLegIds.add(legId);
+      newAlerts.push({
+        pos: {
+          id: `${pkg.strategy} (${pkg.expiry})`,
+          type: pkg.strategy,
+          strike: pkg.legs.map(l => l.strike).join("/"),
+          delta: pkg.netDelta,
+          pnl: pkg.netPnl,
+          premium: pkg.netCredit,
+          currentPrice: Math.max(0, pkg.netCredit - pkg.netPnl),
+          dte: pkg.dte,
+        },
+        alertKey: gAlert.alertKey,
+        alertLevel: gAlert.alertLevel,
+        tacticalAction: gAlert.tacticalAction,
+        reason: gAlert.reason,
+        pctProfit: pkg.netProfitPct,
+        isPackageAlert: true,
+        packageInfo: pkg,
+      });
+    }
+  }
 
   for (const pos of positions) {
-    const absDelta = Math.abs(pos.delta);
-    const pct = pos.premium > 0 ? ((pos.premium - pos.currentPrice) / pos.premium) * 100 : 0;
+    // A package alert already covers every leg in that spread this cycle.
+    if (packageAlertedLegIds.has(pos.id)) continue;
+    const tracked = trackerMap.get(pos.id) || {};
+    const absDelta = Math.abs(pos.delta || 0);
+    const rollTarget = absDelta >= STRATEGY_CONFIG.defense.warningDelta && Array.isArray(context.optionMarks)
+      ? findBestRollTarget(pos, context.optionMarks, context.btcPrice || 0)
+      : null;
 
-    // 1. Hard Stop Loss (2.0x Premium) — Critical
-    const stopLossKey = `${pos.id}::STOP_LOSS`;
-    if (prefs.criticalDefense && pos.pnl < 0 && Math.abs(pos.pnl) >= pos.premium * cfg.exit.hardStopLossMultiplier) {
-      if (!alertedIds.has(stopLossKey)) {
-        newAlerts.push({
-          pos,
-          alertKey: stopLossKey,
-          alertLevel: "CRITICAL",
-          tacticalAction: "ปิดสถานะทันทีเพื่อตัดขาดทุนตามวินัย 2× Premium",
-          reason: `🚨 HARD STOP LOSS: ขาดทุนแตะ 2× Premium (${pos.pnl} USD) — ปิดตำแหน่งทันที!`,
-        });
-        continue;
-      }
+    const exit = evaluateExit(pos, {
+      ...context,
+      peakProfitPct: context.peakProfitPct ?? tracked.peakProfitPct ?? null,
+      daysHeld: context.daysHeld ?? pos.daysHeld ?? tracked.daysHeld ?? null,
+      isProtectedWing: protectedWingIds.has(pos.id),
+      rollTarget,
+    });
+
+    const key = (suffix) => `${pos.id}::${suffix}`;
+    const tpLimitNote = exit.tpLimitPrice != null ? ` (Buyback Limit ~$${exit.tpLimitPrice})` : "";
+    const slLimitNote = exit.slLimitPrice != null ? ` (Stop Price ~$${exit.slLimitPrice})` : "";
+    // Match the stop wording used by the exit engine so a condor risk stop or
+    // a long-option premium stop never gets labeled as "× Credit".
+    const isCondorRiskStop = exit.metrics?.isShort && exit.metrics?.maxRisk > 0
+      && exit.stopLossUsd < exit.metrics.premium * exit.stopMultiple;
+    const stopText = isCondorRiskStop
+      ? `${STRATEGY_CONFIG.exit?.condorMaxRiskStopPct ?? 50}% of Max Risk`
+      : exit.metrics?.isShort
+        ? `${exit.stopMultiple}× Credit`
+        : `${exit.stopLossPct}% of Premium`;
+    const rollNote = rollTarget
+      ? ` → แนะนำ Roll ไป ${rollTarget.symbol} (${rollTarget.dte}d, ${rollTarget.isNetCredit ? `Net Credit +$${rollTarget.netCreditDollar}` : `Debit $${rollTarget.netCreditDollar}`})`
+      : "";
+
+    const emit = (alertKey, alertLevel, tacticalAction, reason) => {
+      if (alertedIds.has(alertKey)) return true;
+      newAlerts.push({
+        pos,
+        alertKey,
+        alertLevel,
+        tacticalAction,
+        reason,
+        exitPlan: exit,
+        pctProfit: exit.profitPct,
+      });
+      return true;
+    };
+
+    // 1. Hard stop loss — exact strategy / late-DTE tightened multiple
+    if (prefs.criticalDefense && exit.state === "HARD_STOP") {
+      emit(
+        key(`STOP_LOSS_${isCondorRiskStop ? "MAX_RISK" : `${exit.stopMultiple}x`}`),
+        "CRITICAL",
+        `ปิดสถานะทันทีเพื่อตัดขาดทุนตามวินัย ${stopText}${slLimitNote}`,
+        `🚨 HARD STOP LOSS: ขาดทุน ${exit.pnlUsd.toFixed(2)} USD (${exit.profitPct.toFixed(1)}%) แตะ Stop ${stopText} — ปิดตำแหน่งทันที!`,
+      );
+      continue;
     }
 
-    // 2. DTE Exit (<= 2 days) — Critical
-    const dteKey = `${pos.id}::DTE_EXIT`;
-    if (prefs.criticalDefense && pos.dte <= cfg.exit.dteStop) {
-      if (!alertedIds.has(dteKey)) {
-        newAlerts.push({
-          pos,
-          alertKey: dteKey,
-          alertLevel: "CRITICAL",
-          tacticalAction: "ปิดทำกำไร/ตัดความเสี่ยงก่อนวันหมดอายุ หลีกเลี่ยง Gamma Risk",
-          reason: `⏰ DTE EXIT: เหลือ ${pos.dte} วัน — ห้ามถือข้าม Expiry (Gamma Risk สูง)`,
-        });
-        continue;
-      }
+    // 2. Full take profit / Quick TP
+    if (prefs.takeProfit && (exit.state === "TP2" || exit.state === "QUICK_TP")) {
+      const target = exit.state === "QUICK_TP" ? exit.quickTpPct : exit.tp2Pct;
+      emit(
+        key(`${exit.state}_${target}`),
+        "TAKE_PROFIT",
+        `ปิดทำกำไรทั้งหมดที่ ${target}% ตามระบบเพื่อเคลียร์ Margin ไปเปิดรอบใหม่${tpLimitNote}`,
+        `🎯 TAKE PROFIT: กำไร ${exit.profitPct.toFixed(1)}% (>= ${target}%) — ปิดทำกำไรตามแผน`,
+      );
+      continue;
     }
 
-    // 3. Main Take Profit — use the central strategy configuration
-    const tpKey = `${pos.id}::TP_${cfg.exit.mainTpPct}`;
-    if (prefs.takeProfit && pct >= cfg.exit.mainTpPct) {
-      if (!alertedIds.has(tpKey)) {
-        newAlerts.push({
-          pos,
-          alertKey: tpKey,
-          alertLevel: "TAKE_PROFIT",
-          tacticalAction: `ปิดทำกำไรเมื่อถึง ${cfg.exit.mainTpPct}% ตามระบบเพื่อเคลียร์ Margin ไปเปิดรอบใหม่`,
-          reason: `🎯 TAKE PROFIT: กำไร ${pct.toFixed(0)}% (>= ${cfg.exit.mainTpPct}%) — ปิดทำกำไรตามแผน`,
-        });
-        continue;
-      }
+    // 3. Mandatory DTE exit
+    if (prefs.criticalDefense && exit.state === "DTE_EXIT") {
+      emit(
+        key(`DTE_EXIT_${exit.dteStop}`),
+        "CRITICAL",
+        `ปิดทำกำไร/ตัดความเสี่ยงก่อนวันหมดอายุ หลีกเลี่ยง Gamma Risk${tpLimitNote}`,
+        `⏰ DTE EXIT: เหลือ ${exit.dte} วัน (<= ${exit.dteStop}) — ห้ามถือข้าม Expiry (Gamma Risk สูง)`,
+      );
+      continue;
     }
 
-    // 4. Delta Defense Action Level (>= 0.65) — Critical Action
-    const delta65Key = `${pos.id}::DELTA_${cfg.defense.actionDelta}`;
-    if (prefs.criticalDefense && absDelta >= cfg.defense.actionDelta) {
-      if (!alertedIds.has(delta65Key)) {
-        newAlerts.push({
-          pos,
-          alertKey: delta65Key,
-          alertLevel: "CRITICAL",
-          tacticalAction: "ปิดทำกำไรขาที่ปลอดภัย และ Roll ขาที่ถูกทดสอบออกไป หรือปิดทั้งคู่",
-          reason: `🚨 ACTION REQUIRED: Delta ${pos.delta.toFixed(2)} >= ${cfg.defense.actionDelta} — ต้อง Close หรือ Roll 1 ครั้ง`,
-        });
-        continue;
-      }
+    // 4. Trailing Profit Lock / Breakeven Stop
+    if (prefs.trailingTp !== false && exit.state === "TRAILING_TP") {
+      emit(
+        key("TRAILING_TP"),
+        "TAKE_PROFIT",
+        `${exit.tacticalAction}${tpLimitNote}`,
+        exit.reason,
+      );
+      continue;
     }
 
-    // 5. Delta Defense Mode (>= 0.52) — Warning Mode
-    const delta52Key = `${pos.id}::DELTA_${cfg.defense.strongWarningDelta}`;
-    if (prefs.warningDefense && absDelta >= cfg.defense.strongWarningDelta) {
-      if (!alertedIds.has(delta52Key)) {
-        newAlerts.push({
-          pos,
-          alertKey: delta52Key,
-          alertLevel: "WARNING",
-          tacticalAction: "เตรียมตั้ง Limit Order ปิด หรือเตรียม Roll ขาตรงข้ามเข้ามาชดเชย",
-          reason: `⚠️ DEFENSIVE MODE: Delta ${pos.delta.toFixed(2)} >= ${cfg.defense.strongWarningDelta} — เตรียม Close / Roll`,
-        });
-        continue;
-      }
+    if (prefs.trailingTp !== false && exit.state === "BREAKEVEN_STOP") {
+      emit(
+        key("BREAKEVEN_STOP"),
+        "WARNING",
+        `${exit.tacticalAction}`,
+        exit.reason,
+      );
+      continue;
     }
 
-    // 6. Delta Warning (>= 0.38) — Early Review
-    const delta38Key = `${pos.id}::DELTA_${cfg.defense.warningDelta}`;
-    if (prefs.warningDefense && absDelta >= cfg.defense.warningDelta) {
-      if (!alertedIds.has(delta38Key)) {
-        newAlerts.push({
-          pos,
-          alertKey: delta38Key,
-          alertLevel: "REVIEW",
-          tacticalAction: "เฝ้าระวังและติดตามระดับราคา BTC ต่อเนื่อง",
-          reason: `⚠️ DEFENSIVE REVIEW: Delta ${pos.delta.toFixed(2)} >= ${cfg.defense.warningDelta} — เริ่มเฝ้าระวัง`,
-        });
-        continue;
-      }
+    // 5. Partial take profit + move stop to breakeven
+    if (prefs.takeProfit && exit.state === "TP1") {
+      emit(
+        key(`TP1_${exit.tp1Pct}`),
+        "TAKE_PROFIT_PARTIAL",
+        `ปิด ${exit.tp1ClosePct}% ของสถานะ และเลื่อน Stop ไป Breakeven (Mark ${exit.breakevenMarkPerUnit != null ? exit.breakevenMarkPerUnit.toFixed(1) : "-"})`,
+        `🎯 TAKE PROFIT 1: กำไร ${exit.profitPct.toFixed(1)}% (>= ${exit.tp1Pct}%) — ปิด ${exit.tp1ClosePct}% แล้วเลื่อน Stop ไป Breakeven`,
+      );
+      continue;
+    }
+
+    // 6. Delta action level (roll or close)
+    if (prefs.criticalDefense && (exit.state === "ROLL_PENDING" || exit.state === "DELTA_EXIT")) {
+      const action = exit.state === "ROLL_PENDING"
+        ? `ปิดทำกำไรขาที่ปลอดภัย และ Roll ขาที่ถูกทดสอบออกไป หรือปิดทั้งคู่${rollNote}`
+        : "ใช้สิทธิ์ Roll แล้ว — ปิดสถานะทันที";
+      emit(
+        key(`DELTA_ACTION_${STRATEGY_CONFIG.defense.actionDelta}`),
+        "CRITICAL",
+        action,
+        `🚨 ACTION REQUIRED: Delta ${exit.delta.toFixed(2)} >= ${STRATEGY_CONFIG.defense.actionDelta} — ${exit.state === "ROLL_PENDING" ? "Close หรือ Roll 1 ครั้ง" : "ต้องปิดสถานะ"}${rollNote}`,
+      );
+      continue;
+    }
+
+    // 7. Spot Strike Breach (ITM)
+    if (prefs.criticalDefense && exit.state === "STRIKE_BREACH") {
+      emit(
+        key("STRIKE_BREACH"),
+        "CRITICAL",
+        `${exit.tacticalAction}${rollNote}`,
+        `${exit.reason}${rollNote}`,
+      );
+      continue;
+    }
+
+    // 8. Defensive mode
+    if (prefs.warningDefense && exit.state === "DEFENSIVE") {
+      emit(
+        key(`DELTA_${STRATEGY_CONFIG.defense.strongWarningDelta}`),
+        "WARNING",
+        `เตรียมตั้ง Limit Order ปิด หรือเตรียม Roll ขาตรงข้ามเข้ามาชดเชย${rollNote}`,
+        `⚠️ DEFENSIVE MODE: Delta ${exit.delta.toFixed(2)} >= ${STRATEGY_CONFIG.defense.strongWarningDelta} — เตรียม Close / Roll${rollNote}`,
+      );
+      continue;
+    }
+
+    // 9. Early delta warning or Near Strike Buffer
+    if (prefs.warningDefense && exit.state === "WARNING") {
+      emit(
+        key(`DELTA_${STRATEGY_CONFIG.defense.warningDelta}`),
+        "REVIEW",
+        `เฝ้าระวังและติดตามระดับราคา BTC ต่อเนื่อง${rollNote}`,
+        `⚠️ DEFENSIVE REVIEW: Delta ${exit.delta.toFixed(2)} >= ${STRATEGY_CONFIG.defense.warningDelta} — เริ่มเฝ้าระวัง`,
+      );
+      continue;
+    }
+
+    if (prefs.warningDefense && exit.state === "NEAR_STRIKE") {
+      emit(
+        key("NEAR_STRIKE"),
+        "WARNING",
+        `${exit.tacticalAction}${rollNote}`,
+        exit.reason,
+      );
+      continue;
+    }
+
+    // 10. DTE review
+    if (prefs.warningDefense && exit.state === "DTE_REVIEW") {
+      emit(
+        key(`DTE_REVIEW_${exit.dteReview}`),
+        "REVIEW",
+        "เตรียมแผนปิดสถานะหรือ Roll ก่อนวันหมดอายุ",
+        `⏰ DTE REVIEW: เหลือ ${exit.dte} วัน (<= ${exit.dteReview}) — เตรียมปิดสถานะ`,
+      );
     }
   }
 
@@ -247,7 +443,34 @@ export function checkPortfolioAlerts(positions, accountInfo, alertedIds, prefs =
     }
   }
 
-  // 2. Net Portfolio Delta Imbalance
+  // 2. Daily Drawdown Circuit Breaker Alert
+  if (accountInfo && Number(accountInfo.equity) > 0 && prefs.criticalDefense) {
+    const equity = Number(accountInfo.equity);
+    const totalPnl = Array.isArray(positions)
+      ? positions.reduce((s, p) => s + (Number(p.pnl) || 0), 0)
+      : 0;
+    const dailyPnl = accountInfo.dailyPnl != null ? Number(accountInfo.dailyPnl) : totalPnl;
+    const dailyLossPct = dailyPnl < 0 ? (-dailyPnl / equity) * 100 : 0;
+
+    if (dailyLossPct >= cfg.drawdown.dailyLossLimitPct) {
+      const ddKey = `portfolio::DAILY_LOSS_STOP`;
+      if (!alertedIds.has(ddKey)) {
+        portfolioAlerts.push({
+          alertKey: ddKey,
+          alertLevel: "CRITICAL",
+          tacticalAction: `หยุดเปิด Position ใหม่ทันทีวันนี้ และทบทวนตัดขาดทุนสัญญาที่ถูกลาก (Circuit Breaker ${cfg.drawdown.dailyLossLimitPct}%)`,
+          reason: `🚨 DAILY LOSS LIMIT HIT: ขาดทุน ${dailyLossPct.toFixed(2)}% ของพอร์ต ($${dailyPnl.toFixed(2)}) >= ลิมิต ${cfg.drawdown.dailyLossLimitPct}%`,
+          posType: "PORTFOLIO",
+          posId: "DAILY_STOP",
+          delta: 0,
+          pnl: Math.round(dailyPnl * 100) / 100,
+          pctProfit: -Math.round(dailyLossPct * 10) / 10,
+        });
+      }
+    }
+  }
+
+  // 3. Net Portfolio Delta Imbalance
   if (Array.isArray(positions) && positions.length > 0 && prefs.warningDefense) {
     const netDelta = positions.reduce((s, p) => s + (p.positionDelta ?? ((p.delta || 0) * (p.size || 1))), 0);
     const absNetDelta = Math.abs(netDelta);
@@ -259,7 +482,7 @@ export function checkPortfolioAlerts(positions, accountInfo, alertedIds, prefs =
         portfolioAlerts.push({
           alertKey: deltaHardKey,
           alertLevel: "CRITICAL",
-          tacticalAction: "พอร์ตเอียงทิศทางมากเกินไป แนะนำ Roll ปรับ Strike ขาตรงข้ามเพื่อคืนสมดุล Delta Neutral",
+          tacticalAction: "พอร์ตเอียงทิศทางมากเกินไป แนะนำ Roll ปรับ Strike ขาตรงข้าม หรือ Hedge ด้วย BTCUSDT Perp",
           reason: `🚨 NET DELTA IMBALANCE: Net Delta ${netDelta > 0 ? "+" : ""}${netDelta.toFixed(2)} เกินขีดจำกัด ${cfg.portfolioDelta.hardLimit}`,
           posType: "PORTFOLIO",
           posId: "NET_DELTA",

@@ -1,4 +1,5 @@
 import { T } from "./tokens.js";
+import { evaluateExit } from "./services/exitEngine.js";
 
 // ─── Formatters ───────────────────────────────────────────────────────────────
 export const fmt = (n, dec = 2) => {
@@ -26,19 +27,13 @@ export const deltaColor = (d) => {
 };
 export const statusColor = (s) => ({ healthy: T.green, warning: T.amber, danger: T.red, defensive: T.red }[s] ?? T.textSecondary);
 
-// ─── Position health classifier v3.0 ──────────────────────────────────────────
+// ─── Position health classifier v3.1 ──────────────────────────────────────────
+// Delegates to the exit engine so the row colour, alert severity and
+// TP/SL levels can never drift apart.
 export function classify(pos) {
-  const absDelta = Math.abs(pos.delta || 0);
-  const dte = pos.dte ?? 999;
-  const pnl = pos.pnl || 0;
-  const premium = pos.premium || 0;
-
-  if ((premium > 0 && pnl < 0 && Math.abs(pnl) >= premium * 2.0) || dte <= 2 || absDelta >= 0.52) {
-    return "danger";
-  }
-  if (absDelta >= 0.38 || dte <= 4) {
-    return "warning";
-  }
+  const exit = evaluateExit(pos);
+  if (exit.level === "danger") return "danger";
+  if (exit.level === "warning") return "warning";
   return "healthy";
 }
 

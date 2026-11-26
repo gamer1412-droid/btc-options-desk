@@ -1,17 +1,24 @@
 import { useState } from "react";
 import { T } from "../tokens.js";
 import { fmtUSD, pnlColor, deltaColor, statusColor } from "../utils.js";
+import { evaluateExit, findBestRollTarget } from "../services/exitEngine.js";
 import { Pill } from "./Pill.jsx";
 
 // Grid column definition — shared between header and rows
-export const POSITION_GRID_COLS = "85px 90px 50px 65px 65px 60px 75px 85px 85px 115px";
-export const POSITION_MIN_WIDTH = 740;
+export const POSITION_GRID_COLS = "85px 90px 50px 65px 65px 60px 75px 115px 95px 115px";
+export const POSITION_MIN_WIDTH = 815;
 
-export function PositionRow({ pos, onAnalyze, onOpenPayoff }) {
+export function PositionRow({ pos, btcPrice = 0, optionMarks = [], profileKey = null, onAnalyze, onOpenPayoff }) {
   const [hovered, setHovered] = useState(false);
   const isCall = pos.type.includes("Call");
-  const profit = pos.premium > 0 ? ((pos.premium - pos.currentPrice) / pos.premium) * 100 : 0;
+  const rollTarget = Math.abs(pos.delta || 0) >= 0.38 && Array.isArray(optionMarks) && optionMarks.length > 0
+    ? findBestRollTarget(pos, optionMarks, btcPrice)
+    : null;
+  const exit = evaluateExit(pos, { btcPrice, profileKey, rollTarget });
+  const m = exit.metrics;
+  const profit = exit.profitPct;
   const posThetaDollar = Math.abs(pos.theta) * (pos.size || 1);
+  const fmtMark = (value) => value == null ? "-" : fmtUSD(value, value < 100 ? 2 : 0);
 
   const desktopBase = {
     display: "grid",
@@ -71,30 +78,62 @@ export function PositionRow({ pos, onAnalyze, onOpenPayoff }) {
           <div style={{ fontSize: 10, color: profit >= 0 ? T.green : T.red, fontFamily: T.font, opacity: 0.85 }}>
             {profit > 0 ? "+" : ""}
             {profit.toFixed(1)}%
+            {m?.isSlippageTrap && (
+              <span title="ราคาปิดจริง (Ask/Bid) ยังต่ำกว่า Mark Price เพราะ Spread กว้าง" style={{ color: T.amber, marginLeft: 4 }}>
+                ⚠Ask
+              </span>
+            )}
+          </div>
+          {/* TP / SL Progress Bar */}
+          <div style={{ width: "92%", height: 3, background: T.bg3, borderRadius: 2, marginTop: 3, overflow: "hidden" }}>
+            <div style={{
+              width: `${profit >= 0 ? (m?.tpProgressPct ?? 0) : (m?.slProgressPct ?? 0)}%`,
+              height: "100%",
+              background: profit >= 0 ? T.green : T.red,
+              transition: "width 0.3s ease",
+            }} />
+          </div>
+          <div
+            title={exit.reason || `Entry ${fmtMark(exit.entryPerUnit)} · TP1 ${fmtMark(exit.tp1MarkPerUnit)} · TP2 ${fmtMark(exit.tp2MarkPerUnit)} · SL ${fmtMark(exit.stopMarkPerUnit)}`}
+            style={{ fontSize: 9, color: T.textMuted, fontFamily: T.font, marginTop: 2, whiteSpace: "nowrap" }}
+          >
+            SL {fmtMark(exit.stopMarkPerUnit)} · TP {fmtMark(exit.tp2MarkPerUnit)}
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <div
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: "50%",
-              background: statusColor(pos.status),
-              boxShadow: `0 0 8px ${statusColor(pos.status)}`,
-            }}
-          />
-          <span
-            style={{
-              color: statusColor(pos.status),
-              fontSize: 10,
-              fontFamily: T.font,
-              textTransform: "uppercase",
-              letterSpacing: 1,
-              fontWeight: 700,
-            }}
-          >
-            {pos.status}
-          </span>
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: statusColor(pos.status),
+                boxShadow: `0 0 8px ${statusColor(pos.status)}`,
+              }}
+            />
+            <span
+              style={{
+                color: statusColor(pos.status),
+                fontSize: 10,
+                fontFamily: T.font,
+                textTransform: "uppercase",
+                letterSpacing: 1,
+                fontWeight: 700,
+              }}
+            >
+              {pos.status}
+            </span>
+          </div>
+          {m?.strikeDistancePct != null && (
+            <div style={{ fontSize: 9, color: m.isStrikeBreached ? T.red : m.isNearStrike ? T.amber : T.textMuted, fontFamily: T.font, marginTop: 2 }}>
+              {m.isStrikeBreached ? `ITM ${m.strikeDistancePct}%` : `Buf +${m.strikeDistancePct}%`}
+            </div>
+          )}
+          {rollTarget && (
+            <div title={`Roll ไป ${rollTarget.symbol} (${rollTarget.dte}d)`} style={{ fontSize: 9, color: T.blue, fontFamily: T.font, marginTop: 1, whiteSpace: "nowrap" }}>
+              Roll→${Math.round(rollTarget.strike / 1000)}k ({rollTarget.isNetCredit ? `+$${rollTarget.netCreditDollar}` : `$${rollTarget.netCreditDollar}`})
+            </div>
+          )}
         </div>
         <div style={{ textAlign: "right", display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6 }}>
           {onOpenPayoff && (
@@ -281,6 +320,26 @@ export function PositionRow({ pos, onAnalyze, onOpenPayoff }) {
               🧠 AI
             </button>
           </div>
+        </div>
+
+        {/* Row 4: Exit plan — exact marks to act on */}
+        <div
+          title={exit.reason}
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            gap: 8,
+            marginTop: 10,
+            paddingTop: 8,
+            borderTop: `1px dashed ${T.border}`,
+            fontSize: 10,
+            color: T.textMuted,
+            fontFamily: T.font,
+          }}
+        >
+          <span>🛑 SL {fmtMark(exit.stopMarkPerUnit)}</span>
+          <span>🎯 TP1 {fmtMark(exit.tp1MarkPerUnit)}</span>
+          <span>🏁 TP2 {fmtMark(exit.tp2MarkPerUnit)}</span>
         </div>
       </div>
     </>
