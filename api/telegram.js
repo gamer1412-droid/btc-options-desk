@@ -12,8 +12,8 @@
 
 import { enforceRateLimit } from "../lib/security.js";
 import { fetchBinanceSnapshot } from "../lib/binancePrivate.js";
-import { calculateDeltaHedge } from "../src/services/sizing.js";
 import { evaluateExit } from "../src/services/exitEngine.js";
+import { DEFAULT_SYSTEM_PROMPT } from "../lib/aiChat.js";
 
 const fmtUsd = (value, digits = 0) => {
   const n = Number(value) || 0;
@@ -137,7 +137,12 @@ ${snapshot.reason}
 💡 ตั้งค่า API key ใน Vercel เพื่อให้บอทอ่าน Net Delta และ Stop Mark จริงได้`;
         } else {
           const { positions, account } = snapshot;
-          const hedge = calculateDeltaHedge(positions, btcPrice);
+          const netDelta = Math.round(positions.reduce((s, p) => s + (Number(p.positionDelta) || 0), 0) * 1000) / 1000;
+          const hedge = {
+            netDelta,
+            urgency: Math.abs(netDelta) >= 0.25 ? "HEDGE_REQUIRED" : Math.abs(netDelta) >= 0.18 ? "CAUTION" : "NEUTRAL",
+            posture: Math.abs(netDelta) < 0.18 ? "สมดุล" : netDelta > 0 ? "เอียง long delta" : "เอียง short delta",
+          };
           const critical = [];
           for (const p of positions) {
             const exit = evaluateExit(p, { btcPrice });
@@ -150,7 +155,7 @@ ${snapshot.reason}
 ━━━━━━━━━━━━━━━━━━━━━
 ₿ *BTC Spot:* ${fmtUsd(btcPrice)}
 📐 *Net Delta:* \`${hedge.netDelta}\` (${hedge.urgency})
-🧭 *Hedge:* ${["NEUTRAL", "NONE"].includes(hedge.hedgeAction) ? "ไม่ต้อง Hedge" : `${hedge.hedgeAction} ${hedge.hedgeQtyBtc} BTC Perp (${fmtUsd(hedge.hedgeNotionalUsd)})`}
+🧭 *Delta Posture:* ${hedge.posture} — ${hedge.urgency === "NEUTRAL" ? "ไม่ต้องปรับ" : "พิจารณา roll หรือปิดขาที่ถูกทดสอบ"}
 📉 *Margin:* ${account?.marginPct ?? 0}% ของ Equity (${fmtUsd(account?.marginUsed)} / ${fmtUsd(account?.equity)})
 
 ${critical.length ? `🚨 *ต้องจัดการ:*\n${critical.join("\n")}` : "✅ ทุกสถานะอยู่ในกรอบ Stop / TP ตามแผน"}`;
@@ -205,16 +210,11 @@ ${critical.length ? `🚨 *ต้องจัดการ:*\n${critical.join("\n
             dvolVal = lastCandle ? Number(lastCandle[4]) : null;
           }
 
-          const systemPrompt = `You are the Lead Institutional BTC Options Desk Analyst for a systematic trading team.
-Desk Trading Rules v3.1:
-- Primary strategies: Short Strangle (30-45 DTE, Delta 0.15-0.20), Iron Condor (defined-risk), Short Put (Delta 0.15-0.25).
-- Profit Target: TP1 at 25% (close half, move stop to breakeven), TP2 at 35% of initial premium, or Quick TP 30% within the first 4 days.
-- Stop-Loss: Strategy stop 1.5x credit for Short Put/Call, 2x credit for Strangle, 1x credit or 50% of max risk for Iron Condor. Tighten to 1.5x when DTE <= 5. Delta defensive levels: warning 0.38, defensive 0.52, action 0.65.
-- Time Exit: Close position when DTE <= 2 days to avoid pin risk.
-- Portfolio Capacity: 35% margin limit ceiling.
-- Live Market Context: BTC Spot Price = ${currentBtc ? `$${currentBtc.toLocaleString()}` : "N/A"}, Deribit 30D DVOL = ${dvolVal ? `${dvolVal.toFixed(1)}%` : "N/A"}.
+          const systemPrompt = `${DEFAULT_SYSTEM_PROMPT}
 
-Answer the user's trading or risk inquiry directly, clearly, concisely, and practically in Thai. Use structured bullet points where helpful. Keep response within 180 words so it is easy to read on mobile Telegram.`;
+ข้อมูลสด: BTC $${currentBtc ? currentBtc.toLocaleString() : "n/a"} | Deribit 30D DVOL ${dvolVal ? dvolVal.toFixed(1) + "%" : "n/a"}
+
+ตอบสั้น 1-3 ประโยค ใช้ตัวเลขจริงจากข้อมูลข้างบนเท่านั้น`;
 
           const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
             method: "POST",
@@ -228,8 +228,8 @@ Answer the user's trading or risk inquiry directly, clearly, concisely, and prac
                 { role: "system", content: systemPrompt },
                 { role: "user", content: userQuery },
               ],
-              max_tokens: 650,
-              temperature: 0.65,
+              max_tokens: 400,
+              temperature: 0.85,
             }),
           });
 

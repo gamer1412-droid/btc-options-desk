@@ -6,7 +6,6 @@
 
 import { STRATEGY_CONFIG } from "../config/strategyConfig.js";
 import { classifyMarketRegime } from "./marketRegime.js";
-import { getHistoryStats } from "./ivHistory.js";
 import { classifyPositionState as classifyExitState } from "./exitEngine.js";
 
 /**
@@ -29,7 +28,7 @@ export function evaluateEntryRules(opp, marketContext = {}, accountInfo = null, 
     regime: 1.0,
     dte: 1.0,
     iv: 1.0,
-    ma20: 1.0,
+    vrp: 1.0,
     volatility: 1.0,
     margin: 1.0,
     drawdown: 1.0,
@@ -41,10 +40,16 @@ export function evaluateEntryRules(opp, marketContext = {}, accountInfo = null, 
   const isShortPut = strategy === "SHORT_PUT";
   const isSkewed = strategy === "SKEWED_STRANGLE";
   const isIronCondor = strategy === "IRON_CONDOR";
+  const isPutSpread = strategy === "PUT_CREDIT_SPREAD";
+  const isNakedPremium = ["SHORT_PUT", "SHORT_CALL", "SKEWED_STRANGLE", "STRANGLE"].includes(strategy);
 
   // ── Market Regime Gate (fail closed) ────────────────────────────────────
   const regime = marketContext.regime?.regime ? marketContext.regime : classifyMarketRegime(marketContext);
-  const strategyAllowed = regime.allowedStrategies.includes(strategy) || (isIronCondor && regime.allowedStrategies.includes("STRANGLE"));
+  // A defined-risk spread of a strategy is always allowed when its naked
+  // parent is allowed — it carries strictly less tail risk.
+  const definedRiskParent = { IRON_CONDOR: "STRANGLE", PUT_CREDIT_SPREAD: "SHORT_PUT", CALL_CREDIT_SPREAD: "SHORT_CALL" };
+  const strategyAllowed = regime.allowedStrategies.includes(strategy)
+    || (definedRiskParent[strategy] ? regime.allowedStrategies.includes(definedRiskParent[strategy]) : false);
 
   if (regime.isNoTrade) {
     isBlocked = true;
@@ -76,6 +81,37 @@ export function evaluateEntryRules(opp, marketContext = {}, accountInfo = null, 
       icon: regime.sizeMultiplier < 1 ? "⚠️" : "✅",
     });
     if (regime.sizeMultiplier < 1) hasWarning = true;
+  }
+
+  // ── Defined-Risk Policy: naked premium is opt-in only ───────────────────
+  if (isNakedPremium && !cfg.sizing.allowNakedPremium) {
+    isBlocked = true;
+    sizeMultiplier = 0;
+    checks.push({
+      rule: "Defined-Risk Policy",
+      status: "BLOCKED",
+      message: "ระบบปิด Naked Short Premium — ใช้ Put Credit Spread หรือ Iron Condor",
+      icon: "⛔",
+    });
+    reasons.push("⛔ อนุญาตเฉพาะ Defined-Risk (Credit Spread / Iron Condor) — Naked Short Premium ถูกปิดไว้");
+  } else if (isNakedPremium) {
+    hasWarning = true;
+    sizeMultiplier *= cfg.sizing.nakedSizeMultiplier ?? 0.5;
+    sizingBreakdown.regime *= 1;
+    checks.push({
+      rule: "Defined-Risk Policy",
+      status: "WARNING",
+      message: `Naked Premium (Override) — ลดขนาดเหลือ ${Math.round((cfg.sizing.nakedSizeMultiplier ?? 0.5) * 100)}%`,
+      icon: "⚠️",
+    });
+    reasons.push(`⚠️ Naked Short Premium เปิดด้วยOverride — ลดขนาดเหลือ ${Math.round((cfg.sizing.nakedSizeMultiplier ?? 0.5) * 100)}%`);
+  } else if (isIronCondor || isPutSpread) {
+    checks.push({
+      rule: "Defined-Risk Policy",
+      status: "PASS",
+      message: "Defined-Risk Spread — ขาดทุนสูงสุดถูกจำกัดไว้ล่วงหน้า",
+      icon: "✅",
+    });
   }
 
   // ── 0. Portfolio Holding Check ──────────────────────────────────────────
@@ -231,154 +267,35 @@ export function evaluateEntryRules(opp, marketContext = {}, accountInfo = null, 
     });
   }
 
-  // ── 4. Implied Volatility (IV) Filter ──────────────────────────────────
-  const ivRank = marketContext.ivRank ?? opp.ivRank ?? null;
+  // ── 4. Premium Richness Filter (VRP or real IV Rank) ───────────────────
+  // VRP = index IV − 30d realised vol. Selling premium only has positive
+  // expectancy when either VRP or the klines-based IV Rank is high enough.
+  const vrp = Number.isFinite(Number(marketContext.vrp)) ? Number(marketContext.vrp) : null;
+  const ivRank = Number.isFinite(Number(marketContext.ivRank))
+    ? Number(marketContext.ivRank)
+    : (Number.isFinite(Number(opp.ivRank)) ? Number(opp.ivRank) : null);
   const ivPercentile = marketContext.ivPercentile ?? opp.ivPercentile ?? null;
-  let ivStats = null;
-  try { ivStats = getHistoryStats(); } catch {}
-  const historyCount = ivStats?.count ?? opp.ivHistoryCount ?? 0;
-  if (ivRank != null) {
-    const rankStr = `IV Rank ${ivRank}%` + (ivPercentile != null ? ` / IVp ${ivPercentile}%` : "");
-    const rangeStr = ivStats && ivStats.min != null ? ` (90d range ${ivStats.min}–${ivStats.max}%, n=${historyCount})` : "";
-    if (ivRank < cfg.iv.ivrMin) {
-      isBlocked = true;
-      checks.push({
-        rule: "IV Rank Filter",
-        status: "BLOCKED",
-        message: `${rankStr} (< ${cfg.iv.ivrMin}%) — Premium ไม่คุ้ม Tail Risk${rangeStr}`,
-        icon: "❌",
-      });
-      reasons.push(`❌ ${rankStr} (ต่ำกว่าเกณฑ์ ${cfg.iv.ivrMin}% → ห้ามเปิด Position)${rangeStr}`);
-    } else {
-      checks.push({
-        rule: "IV Rank Filter",
-        status: "PASS",
-        message: `${rankStr} (>= ${cfg.iv.ivrMin}% พรีเมียมสูง คุ้มค่าเสี่ยง)${rangeStr}`,
-        icon: "✅",
-      });
-    }
+  const vrpOk = vrp != null && vrp >= cfg.iv.vrpMin;
+  const rankOk = ivRank != null && ivRank >= cfg.iv.ivrMin;
+
+  if (vrpOk || rankOk) {
+    checks.push({
+      rule: "Premium Richness (VRP/IV Rank)",
+      status: "PASS",
+      message: `VRP ${vrp != null ? (vrp > 0 ? "+" : "") + vrp.toFixed(1) : "n/a"} / IV Rank ${ivRank != null ? ivRank.toFixed(0) + "%" : "n/a"} — พรีเมียมคุ้มความเสี่ยง`,
+      icon: "✅",
+    });
   } else {
-    const need = 7 - historyCount;
-    const fallbackMsg = historyCount === 0
-      ? "ไม่มีข้อมูล IV Rank ย้อนหลัง — ต้องสะสมอย่างน้อย 7 วันก่อนเปิดสถานะใหม่"
-      : `มีข้อมูลเพียง ${historyCount} วัน — ต้องสะสมครบ 7 วัน (ขาดอีก ${need} วัน) จึงคำนวณ IV Rank ได้`;
     isBlocked = true;
     checks.push({
-      rule: "IV Rank Filter",
+      rule: "Premium Richness (VRP/IV Rank)",
       status: "BLOCKED",
-      message: `⏳ ${fallbackMsg} (90d history: ${historyCount}/7)`,
+      message: `VRP ${vrp != null ? vrp.toFixed(1) : "n/a"} (< ${cfg.iv.vrpMin}) และ IV Rank ${ivRank != null ? ivRank.toFixed(0) + "%" : "n/a"} (< ${cfg.iv.ivrMin}%) — พรีเมียมบางเกินไป`,
       icon: "❌",
     });
-    reasons.push(`❌ ${fallbackMsg} — งดเปิด Position จนกว่าจะมี Historical IV Rank`);
-  }
-
-  // ── 5. Market Regime (Distance from MA20) ──────────────────────────────
-  const rawDistMA20 = marketContext.distFromMA20 != null ? marketContext.distFromMA20 : null;
-  const absDistMA20 = rawDistMA20 != null ? Math.abs(rawDistMA20) : null;
-
-  if (rawDistMA20 != null) {
-    if (isShortPut) {
-      // For Short Put: Upward trend is favorable (moves price away from Put strike).
-      if (rawDistMA20 > 20.0) {
-        hasWarning = true;
-        sizeMultiplier *= 0.50;
-        sizingBreakdown.ma20 *= 0.50;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "WARNING",
-          message: `BTC เหนือ MA20 = +${rawDistMA20.toFixed(1)}% (พุ่งแรงมาก แนะนำลด Size 50% เผื่อ Pullback)`,
-          icon: "⚠️",
-        });
-        reasons.push(`⚠️ BTC วิ่งขึ้นสูงกว่า MA20 มาก (+${rawDistMA20.toFixed(1)}%) → ลด Position Size 50% เผื่อเกิดการย่อตัว`);
-      } else if (rawDistMA20 >= 0) {
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "PASS",
-          message: `BTC เหนือ MA20 = +${rawDistMA20.toFixed(1)}% (ทิศทางขาขึ้น ปลอดภัยต่อ Short Put)`,
-          icon: "✅",
-        });
-      } else if (rawDistMA20 < -10.0) {
-        isBlocked = true;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "BLOCKED",
-          message: `BTC ต่ำกว่า MA20 = ${rawDistMA20.toFixed(1)}% (< -10% Downtrend กดดัน Put)`,
-          icon: "❌",
-        });
-        reasons.push(`❌ BTC อยู่ต่ำกว่า MA20 เกิน -10% (ทิศทางขาลง เสี่ยงเจาะ Put)`);
-      } else {
-        hasWarning = true;
-        sizeMultiplier *= 0.50;
-        sizingBreakdown.ma20 *= 0.50;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "WARNING",
-          message: `BTC ต่ำกว่า MA20 = ${rawDistMA20.toFixed(1)}% (ลด Size 50%)`,
-          icon: "⚠️",
-        });
-        reasons.push(`⚠️ BTC อยู่ต่ำกว่า MA20 เล็กน้อย (${rawDistMA20.toFixed(1)}%) → ลด Size 50%`);
-      }
-    } else if (isSkewed) {
-      // Skewed Strangle: allows upward trend up to 14% without blocking
-      if (rawDistMA20 > 16.0) {
-        isBlocked = true;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "BLOCKED",
-          message: `BTC ห่างจาก MA20 = +${rawDistMA20.toFixed(1)}% (> 16% เสี่ยงทะลุแม้ Call จะไกล)`,
-          icon: "❌",
-        });
-        reasons.push(`❌ BTC ห่างจาก MA20 = +${rawDistMA20.toFixed(1)}% (สูงเกิน 16% แนะนำใช้ Bullish Short Put แทน)`);
-      } else if (absDistMA20 > 8.0) {
-        hasWarning = true;
-        sizeMultiplier *= 0.50;
-        sizingBreakdown.ma20 *= 0.50;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "WARNING",
-          message: `BTC ห่างจาก MA20 = ${rawDistMA20.toFixed(1)}% (Elevated Skew → ลด Size 50%)`,
-          icon: "⚠️",
-        });
-        reasons.push(`⚠️ BTC ห่างจาก MA20 = ${rawDistMA20.toFixed(1)}% → ลด Size 50%`);
-      } else {
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "PASS",
-          message: `BTC ห่างจาก MA20 = ${rawDistMA20.toFixed(1)}% (ผ่านเกณฑ์ Skewed Strangle)`,
-          icon: "✅",
-        });
-      }
-    } else {
-      // Standard Strangle: strict Delta-Neutral Regime
-      if (absDistMA20 > cfg.regime.extremeNoEntryPct) {
-        isBlocked = true;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "BLOCKED",
-          message: `BTC ห่างจาก MA20 = ${absDistMA20.toFixed(1)}% (> 10% Extreme Trend เสี่ยงลาก Call)`,
-          icon: "❌",
-        });
-        reasons.push(`❌ BTC ห่างจาก MA20 = ${absDistMA20.toFixed(1)}% (> 10% แนะนำเปลี่ยนไปใช้ Bullish Short Put)`);
-      } else if (absDistMA20 > cfg.regime.normalMaxPct) {
-        hasWarning = true;
-        sizeMultiplier *= 0.50;
-        sizingBreakdown.ma20 *= 0.50;
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "WARNING",
-          message: `BTC ห่างจาก MA20 = ${absDistMA20.toFixed(1)}% (7–10% Elevated Trend → ลด Size 50%)`,
-          icon: "⚠️",
-        });
-        reasons.push(`⚠️ BTC ห่างจาก MA20 = ${absDistMA20.toFixed(1)}% (Elevated Trend → ลด Size 50%)`);
-      } else {
-        checks.push({
-          rule: "Market Regime (MA20)",
-          status: "PASS",
-          message: `BTC ห่างจาก MA20 = ${absDistMA20.toFixed(1)}% (<= 7% Normal Sideway)`,
-          icon: "✅",
-        });
-      }
-    }
+    reasons.push(
+      `❌ พรีเมียมไม่คุ้มเสี่ยง: VRP ${vrp != null ? vrp.toFixed(1) : "n/a"} vol pts (ต้อง >= ${cfg.iv.vrpMin}) และ IV Rank ${ivRank != null ? ivRank.toFixed(0) + "%" : "n/a"} (ต้อง >= ${cfg.iv.ivrMin}%)`,
+    );
   }
 
   // ── 6. Daily Volatility Safety ──────────────────────────────────────────

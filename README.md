@@ -1,6 +1,6 @@
 # BTC Options Desk
 
-Dashboard ติดตาม BTC Options positions บน Binance แบบ real-time พร้อม AI วิเคราะห์ (ขับเคลื่อนโดย **Groq + Llama 3.3**) และ Telegram alert อัตโนมัติ
+Dashboard ติดตาม BTC Options positions บน Binance แบบ real-time พร้อม AI แชท (Groq เป็นค่าเริ่มต้น, เลือกใช้ Gemini 2.5 Flash ฟรีได้) และ Telegram alert อัตโนมัติ
 
 ## โครงสร้างโปรเจกต์
 
@@ -138,13 +138,14 @@ vercel dev
 
 Endpoints ที่อ่านบัญชี, เรียก AI และส่ง Telegram ต้องมี `Authorization: Bearer <APP_ACCESS_TOKEN>` ส่วน market data สาธารณะยังเรียกได้โดยไม่ต้องปลดล็อก
 
-## ฟีเจอร์ระดับสถาบันในแอป v3.5
+## ฟีเจอร์หลักในแอป v4.0 (Risk-First)
 
 - **Real Order Book Liquidity Integration** — ดึง Bid/Ask จริงและ Trade Volume จาก Binance `/eapi/v1/ticker` คำนวณ Spread % ป้องกัน Slippage
 - **Deribit DVOL & Volatility Risk Premium (VRP)** — เชื่อมโยงดัชนี Deribit 30-Day DVOL เทียบกับ 30D Realized Volatility เพื่อจับจังหวะ Premium Rich/Cheap อย่างแม่นยำ
-- **Defined-Risk Iron Condor Engine** — สแกนหาชุด 4 ขา (Put Credit Spread + Call Credit Spread) จำกัดความเสี่ยงสูงสุด (Capped Tail Risk) พร้อม Payoff Curve
-- **Dynamic Delta Hedging Assistant** — คำนวณ Net Portfolio Delta แบบ Real-time พร้อมระบุ Lot และ Notional USD ที่ต้องเปิด Long/Short บน BTCUSDT Perpetual Futures เพื่อ Rebalance เป็น Delta-Neutral ทันที
-- **Max Pain Strike Analysis** — คำนวณจุด Strike ที่ทำให้ Option Buyers ขาดทุนสูงสุด (Pinning Effect ก่อนวันหมดอายุ)
+- **Defined-Risk First** — Put Credit Spread และ Iron Condor เป็นสินค้าเริ่มต้นของระบบ ส่วน Naked Short Put/Strangle ถูกปิดไว้ (override ได้ใน `strategyConfig`) และลดขนาดเหลือ 50%
+- **Exit math ที่ไปรอด** — Take Profit 60% ของ credit (เดิม 35%), TP1 50% ปิดครึ่ง + Breakeven, Hard Stop 1.0× credit (เดิม 1.5–2.0×) และเพดานขาดทุนต่อไม้ 0.75% ของ equity — break-even win rate ลดจาก ~81% เหลือ ~62.5%
+- **Premium Richness Gate** — เข้าไม้เฉพาะเมื่อ VRP (DVOL − RV30) ≥ 5 vol points หรือ IV Rank ≥ 35% จาก klines จริงรายวัน (ไม่ใช้ IV history สังเคราะห์ในเบราว์เซอร์อีกแล้ว)
+- **Executability Gate** — Bid/Ask spread ทุกขา ≤ 3% และ volume > 0 ก่อนถือว่าเป็นโอกาส
 - **Multi-Dimensional Stress Matrix** — จำลองพอร์ตภายใต้ Spot Shock (±5%, ±10%, ±20%) ผูกกับ IV Vol Shock (+25 Vol pts Crash Scenario)
 - **Interactive AI Desk Analyst (War Room Chat)** — พูดคุยปรึกษากลยุทธ์กับ AI นักวิเคราะห์ประจำโต๊ะเทรดได้ตลอดเวลา:
   - **บน Web Dashboard:** กดปุ่ม **"🧠 AI COPILOT"** ที่ Header หรือปุ่ม Floating ด้านล่างขวา (หรือกด Hotkey `C`) เพื่อเปิดห้องแชทพร้อม Live Context (AI รู้ราคา BTC, Greeks, DVOL, VRP, Positions สดๆ ไม่ต้องพิมพ์บอก)
@@ -171,8 +172,11 @@ curl -F "url=https://<your-vercel-domain>.vercel.app/api/telegram" \
 ## ข้อจำกัดที่ควรรู้
 
 - แอปนี้เป็น **read-only** สำหรับ Binance Options — ปลอดภัย 100% ต่อเงินในบัญชี การเปิด/ปิดคำสั่งทำผ่าน Binance UI
-- Poll ทุก 15 วินาที พร้อม background cron ทุก 10 นาทีสำหรับตรวจจับและแจ้งเตือน 24/7
-- การ Rebalance Delta Hedging เป็นคำแนะนำตัวเลขทางคณิตศาสตร์ ควรพิจารณา Funding Rate และค่าธรรมเนียม Futures ประกอบเสมอ
+- Dashboard poll ทุก 15 วินาที **แต่ทำงานเฉพาะตอนเปิดหน้าเว็บ**
+- Server cron มีสองทาง: `vercel.json` ยิง **วันละครั้ง (01:00 UTC)** ตามข้อจำกัด Vercel Hobby และ `.github/workflows/cron.yml` ยิง **ทุกชั่วโมง** (ต้องใส่ repo secret `CRON_SECRET` ตัวเดียวกับใน Vercel)
+- Trailing TP / Breakeven Stop ทำงานฝั่ง server ได้แล้ว: peak profit ถูกเก็บใน KV (`btc-desk:pos-tracker`) ผ่าน `lib/peakState.js` และ cron ส่ง `trackerMap` + `equity` เข้า `checkAlerts` — แต่ **ต้องตั้ง `KV_REST_API_URL` / `KV_REST_API_TOKEN`** (Vercel KV หรือ Upstash) ไม่อย่างนั้นจะตกไปใช้ memory ของ instance ซึ่งไม่ข้ามรอบ
+- ถ้า KV ยังไม่ตั้ง: Trailing TP / Breakeven Stop ยังทำงานในเบราว์เซอร์ (localStorage) แต่ปิดหน้าเว็บแล้วจะเหลือเฉพาะ Hard Stop, TP, DTE Exit และ Delta alerts
+- ระบบ **read-only 100%** ไม่มีคำสั่งซื้อขายหรือ Futures อัตโนมัติ — ตัวเลข Hedge/Strike ใช้เพื่อการตัดสินใจเท่านั้น
 
 ## ตรวจสอบก่อนส่งขึ้น Production
 

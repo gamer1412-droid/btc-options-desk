@@ -9,6 +9,7 @@ import { classifyMarketRegime } from "../src/services/marketRegime.js";
 import { scanEntryOpportunities, determineOptimalMarketProfile } from "../src/services/scanner.js";
 import { evaluateEntryRules } from "../src/services/rulesEngine.js";
 import { checkAlerts, checkPortfolioAlerts, DEFAULT_ALERT_PREFERENCES } from "../src/services/alerts.js";
+import { buildServerTracker } from "../lib/peakState.js";
 import { parseAccountInfo } from "../src/services/sizing.js";
 import { mapBinancePosition } from "../src/services/binance.js";
 
@@ -259,6 +260,12 @@ export default async function handler(req, res) {
 
     results.positionsChecked = positions.length;
 
+    // Server-side peak tracker (KV-backed). Without it Trailing TP / Breakeven
+    // Stop can never arm here, because the browser's localStorage is absent.
+    const tracker = await buildServerTracker(positions);
+    results.peakTrackedPositions = tracker.tracked;
+    results.peakStatePersisted = tracker.persisted;
+
     // 3. Server-side Entry Scanner — works even when the dashboard is closed.
     // The same regime/risk gate as the browser scanner is used here.
     if (alertsEnabled && Array.isArray(marksData) && marksData.length > 0 && currentBtcPrice > 0) {
@@ -304,6 +311,8 @@ export default async function handler(req, res) {
           btcPrice: currentBtcPrice,
           optionMarks: marksData,
           profileKey: cronProfile?.key,
+          trackerMap: tracker.trackerMap,
+          equity: accountInfo?.equity ?? null,
         })
       : [];
     for (const alert of serverPositionAlerts) {

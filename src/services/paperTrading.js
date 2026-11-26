@@ -1,6 +1,6 @@
 // ─── Paper Trading & Strategy Simulator Engine v2.0 ────────────────────────
 import { STRATEGY_CONFIG } from "../config/strategyConfig.js";
-import { resolveStopMultiplier, resolveTargetTpPct } from "./exitEngine.js";
+import { buildExitSnapshot, resolveStopMultiplier, resolveTargetTpPct } from "./exitEngine.js";
 
 const STORAGE_KEY = "btc_desk_paper_trades_v1";
 
@@ -34,6 +34,12 @@ export function openPaperTrade(opp, size = 1) {
     opp.markPrice ??
     0
   );
+  const snapshot = buildExitSnapshot({
+    strategy: opp.strategy || "SHORT_PUT",
+    premium: premiumPerBtc * normalizedSize,
+    maxRisk: Number(opp.maxRisk ?? opp.maxLoss ?? 0) || 0,
+  });
+
   const newTrade = {
     id: "PT-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6),
     openedAt: new Date().toISOString(),
@@ -47,6 +53,11 @@ export function openPaperTrade(opp, size = 1) {
     premiumPerBtc,
     initialPremiumTotal: premiumPerBtc * normalizedSize,
     maxRisk: Number(opp.maxRisk ?? opp.maxLoss ?? opp.maxLossPerBtc ?? 0) || 0,
+    // Frozen exit plan: TP/SL never drift after the trade is opened.
+    targetTpPct: snapshot.targetTpPct,
+    tp1Pct: snapshot.tp1Pct,
+    stopLossUsd: snapshot.stopLossUsd,
+    stopMultiple: snapshot.stopMultiple,
     currentPnl: 0,
     peakPnlPct: 0,
     maxDrawdownPct: 0,
@@ -136,19 +147,18 @@ export function markPaperTrade(trade, marksBySymbol = new Map(), options = {}) {
     : 0;
 
   const cfg = options.config || STRATEGY_CONFIG;
-  const tpTargetPct = resolveTargetTpPct(options.profileKey, cfg);
-  const quickTpPct = cfg.exit?.quickTpPct ?? 30;
-  const quickTpDays = cfg.exit?.quickTpDays ?? 4;
+  // Use the entry snapshot when present so paper exits match live exits.
+  const tpTargetPct = Number(trade.targetTpPct) > 0 ? Number(trade.targetTpPct) : resolveTargetTpPct(null, cfg);
   const slMult = resolveStopMultiplier(currentDte, cfg, trade.strategy);
-  const trailingArm = cfg.exit?.trailingArmPct ?? 25;
-  const trailingPullback = cfg.exit?.trailingPullbackPct ?? 12;
-  const breakevenArm = cfg.exit?.breakevenArmPct ?? 20;
-  const breakevenFloor = cfg.exit?.breakevenFloorPct ?? 3;
+  const trailingArm = cfg.exit?.trailingArmPct ?? 40;
+  const trailingPullback = cfg.exit?.trailingPullbackPct ?? 15;
+  const breakevenArm = cfg.exit?.breakevenArmPct ?? 30;
+  const breakevenFloor = cfg.exit?.breakevenFloorPct ?? 5;
   const dteStop = cfg.exit?.dteStop ?? 2;
 
   // Same stop math as the live exit engine: short premium is stopped against
   // credit received, and an Iron Condor is capped by a % of defined max risk.
-  let stopLossDollar = initPrem * slMult;
+  let stopLossDollar = Number(trade.stopLossUsd) > 0 ? Number(trade.stopLossUsd) : initPrem * slMult;
   let stopLabel = `${slMult}X`;
   const maxRisk = Number(trade.maxRisk) || 0;
   if (trade.strategy === "IRON_CONDOR" && maxRisk > 0) {
@@ -162,8 +172,6 @@ export function markPaperTrade(trade, marksBySymbol = new Map(), options = {}) {
   let exitTrigger = null;
   if (stopLossDollar > 0 && roundedPnl <= -stopLossDollar) {
     exitTrigger = `AUTO_STOP_LOSS_${stopLabel}`;
-  } else if (daysHeld <= quickTpDays && pnlPct >= quickTpPct) {
-    exitTrigger = "AUTO_QUICK_TP";
   } else if (pnlPct >= tpTargetPct) {
     exitTrigger = "AUTO_TP";
   } else if (currentDte <= dteStop) {
@@ -182,8 +190,9 @@ export function markPaperTrade(trade, marksBySymbol = new Map(), options = {}) {
     executablePnl: executablePnl != null ? Math.round(executablePnl * 100) / 100 : null,
     peakPnlPct: Math.round(peakPnlPct * 10) / 10,
     maxDrawdownPct: Math.round(maxDrawdownPct * 10) / 10,
+    targetTpPct: tpTargetPct,
     tpTargetDollar: Math.round(initPrem * (tpTargetPct / 100) * 100) / 100,
-    tp1TargetDollar: Math.round(initPrem * ((cfg.exit?.tp1Pct ?? 25) / 100) * 100) / 100,
+    tp1TargetDollar: Math.round(initPrem * ((Number(trade.tp1Pct) > 0 ? Number(trade.tp1Pct) : (cfg.exit?.tp1Pct ?? 50)) / 100) * 100) / 100,
     slLimitDollar: -Math.round(stopLossDollar * 100) / 100,
     recommendedExit: exitTrigger,
     lastMarkedAt: new Date().toISOString(),

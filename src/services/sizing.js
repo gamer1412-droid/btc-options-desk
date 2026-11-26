@@ -159,66 +159,7 @@ export function calculatePortfolioStress(currentPositions = [], btcPrice = 0, eq
   };
 }
 
-/**
- * Dynamic Delta Hedging Assistant:
- * Calculates required position in BTCUSDT Perpetual Futures to neutralize portfolio delta back to 0.00.
- */
-export function calculateDeltaHedge(currentPositions = [], btcPrice = 0) {
-  if (!Array.isArray(currentPositions) || currentPositions.length === 0 || btcPrice <= 0) {
-    return {
-      available: false,
-      netDelta: 0,
-      hedgeAction: "NONE",
-      hedgeQtyBtc: 0,
-      hedgeNotionalUsd: 0,
-      urgency: "NEUTRAL",
-      statusText: "ไม่มี Position เปิดอยู่",
-      badgeColor: "green",
-    };
-  }
-
-  const netDelta = currentPositions.reduce((sum, p) => sum + (Number(p.positionDelta) || 0), 0);
-  const roundedNetDelta = Math.round(netDelta * 1000) / 1000;
-  const absDelta = Math.abs(roundedNetDelta);
-
-  // If netDelta > 0, portfolio is LONG delta -> need to SHORT BTC Perp to neutralize
-  // If netDelta < 0, portfolio is SHORT delta -> need to BUY (LONG) BTC Perp to neutralize
-  const hedgeAction = roundedNetDelta > 0.005 ? "SHORT" : roundedNetDelta < -0.005 ? "LONG" : "NEUTRAL";
-  const hedgeQtyBtc = Math.round(absDelta * 100) / 100; // 2 decimal precision (0.01 BTC lot)
-  const hedgeNotionalUsd = Math.round(hedgeQtyBtc * btcPrice);
-
-  const warnThreshold = STRATEGY_CONFIG.portfolioDelta?.warningThreshold ?? 0.18;
-  const hardLimit = STRATEGY_CONFIG.portfolioDelta?.hardLimit ?? 0.25;
-
-  let urgency = "NEUTRAL";
-  let statusText = "พอร์ตอยู่ในสภาวะ Delta Neutral (สมดุลปลอดภัย)";
-  let badgeColor = "green";
-
-  if (absDelta >= hardLimit) {
-    urgency = "HEDGE_REQUIRED";
-    statusText = `🚨 Delta พอร์ตเอียงสูง (${roundedNetDelta > 0 ? "+" : ""}${roundedNetDelta}) แนะนำเปิด ${hedgeAction} ${hedgeQtyBtc} BTC บน BTCUSDT Perp ทันที`;
-    badgeColor = "red";
-  } else if (absDelta >= warnThreshold) {
-    urgency = "CAUTION";
-    statusText = `⚠️ Delta พอร์ตเริ่มเอียง (${roundedNetDelta > 0 ? "+" : ""}${roundedNetDelta}) ควรพิจารณา ${hedgeAction} ${hedgeQtyBtc} BTC บน BTCUSDT Perp`;
-    badgeColor = "amber";
-  }
-
-  return {
-    available: true,
-    netDelta: roundedNetDelta,
-    hedgeAction,
-    hedgeQtyBtc,
-    hedgeNotionalUsd,
-    urgency,
-    statusText,
-    badgeColor,
-    instrument: "BTCUSDT Perpetual Futures",
-    targetDelta: 0.0,
-  };
-}
-
-/**
+undefined/**
  * Calculate position sizing recommendations for a Short Strangle opportunity.
  *
  * @param {object} accountInfo - Parsed account info from parseAccountInfo()
@@ -261,7 +202,8 @@ export function calculatePositionSize(accountInfo, opp, btcPrice, sizeMultiplier
   const stopMultiple = resolveStopMultiplier(opp.dte, cfg, strategyKey);
   let maxLossPerBtc = totalPremiumPerBtc * stopMultiple;
   const condorMaxRisk = Number(opp.maxRisk ?? opp.maxLossPerBtc ?? 0);
-  if (strategyKey === "IRON_CONDOR" && condorMaxRisk > 0) {
+  const isDefinedRiskSpread = ["IRON_CONDOR", "PUT_CREDIT_SPREAD", "CALL_CREDIT_SPREAD"].includes(strategyKey);
+  if (isDefinedRiskSpread && condorMaxRisk > 0) {
     const riskStop = condorMaxRisk * ((cfg.exit.condorMaxRiskStopPct ?? 50) / 100);
     maxLossPerBtc = Math.min(maxLossPerBtc, riskStop);
   }

@@ -1,0 +1,52 @@
+name: BTC Options Desk — Hourly Alerts
+
+# Vercel Hobby allows only one cron run per day, so this workflow provides the
+# hourly tick that keeps Trailing TP / Breakeven Stop and entry signals alive
+# while the dashboard is closed.
+#
+# Required repo secrets (Settings → Secrets and variables → Actions):
+#   CRON_SECRET — same value as the Vercel env var CRON_SECRET
+#   APP_URL     — optional, defaults to https://btc-options-desk.vercel.app
+
+on:
+  schedule:
+    - cron: "0 * * * *" # ทุกชั่วโมง (UTC)
+  workflow_dispatch: # กด Run เองได้จากแท็บ Actions
+
+concurrency:
+  group: btc-options-desk-cron
+  cancel-in-progress: false
+
+jobs:
+  ping-cron:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger /api/cron
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_URL: ${{ secrets.APP_URL || 'https://btc-options-desk.vercel.app' }}
+        run: |
+          set -uo pipefail
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "❌ Missing CRON_SECRET secret in this repository"
+            exit 1
+          fi
+          url="${APP_URL%/}/api/cron"
+          echo "⏰ $(date -u) → $url"
+          code=""
+          for attempt in 1 2 3; do
+            code=$(curl -sS --max-time 60 -o /tmp/cron.json -w "%{http_code}" \
+              -H "Authorization: Bearer $CRON_SECRET" \
+              -H "User-Agent: btc-options-desk-cron" \
+              "$url" || echo "000")
+            echo "attempt $attempt → HTTP $code"
+            head -c 1500 /tmp/cron.json 2>/dev/null; echo ""
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+          if [ "$code" != "200" ]; then
+            echo "❌ Cron failed with $code"
+            exit 1
+          fi
+          echo "✅ Cron ok"

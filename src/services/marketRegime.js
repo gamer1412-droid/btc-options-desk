@@ -37,7 +37,7 @@ const REGIME_META = {
     label: "BULL TREND",
     color: "#00f0a8",
     action: "BULLISH_PREMIUM",
-    allowedStrategies: ["SHORT_PUT", "SKEWED_STRANGLE"],
+    allowedStrategies: ["PUT_CREDIT_SPREAD", "SHORT_PUT", "SKEWED_STRANGLE"],
     sizeMultiplier: 0.75,
   },
   BEAR_TREND: {
@@ -51,7 +51,7 @@ const REGIME_META = {
     label: "RANGE + HIGH IV",
     color: "#c084fc",
     action: "NEUTRAL_PREMIUM",
-    allowedStrategies: ["STRANGLE"],
+    allowedStrategies: ["IRON_CONDOR", "STRANGLE"],
     sizeMultiplier: 0.75,
   },
   RANGE_LOW_IV: {

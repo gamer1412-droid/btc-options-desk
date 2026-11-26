@@ -14,13 +14,11 @@ import {
   ALERT_STORAGE_KEY,
   ENTRY_STORAGE_KEY,
 } from "./services/alerts.js";
-import { scanEntryOpportunities, determineOptimalMarketProfile, calculateMaxPain } from "./services/scanner.js";
-import { parseAccountInfo, calculatePortfolioCapacity, calculateDeltaHedge } from "./services/sizing.js";
+import { scanEntryOpportunities, determineOptimalMarketProfile } from "./services/scanner.js";
+import { parseAccountInfo, calculatePortfolioCapacity } from "./services/sizing.js";
 import { evaluateStrategyGroups } from "./services/exitEngine.js";
 import { loadPaperTrades } from "./services/paperTrading.js";
-import { SoundFX } from "./services/soundFx.js";
 import { classifyMarketRegime, stabilizeMarketRegime } from "./services/marketRegime.js";
-import { recordIv, getIvRank, getIvPercentile, ensureBackfilledHistory } from "./services/ivHistory.js";
 
 import { MetricCard } from "./components/MetricCard.jsx";
 import { Pill } from "./components/Pill.jsx";
@@ -80,7 +78,6 @@ export default function App() {
   const [alertPrefs, setAlertPrefs]             = useState(() => getAlertPreferences());
   const [alertModalOpen, setAlertModalOpen]     = useState(false);
   const [accountInfo, setAccountInfo]           = useState(null);
-  const [isMuted, setIsMuted]                   = useState(() => SoundFX.isMuted());
   const [payoffSetup, setPayoffSetup]           = useState(null);
   const [paperModalOpen, setPaperModalOpen]     = useState(false);
   const [paperCount, setPaperCount]             = useState(0);
@@ -169,29 +166,23 @@ export default function App() {
       if (currentBtcPrice) setBtcPrice(currentBtcPrice);
 
       // ── Market IV (average of all available option marks) ──────────────────
-      let currentMarketIv = null;
-      if (Array.isArray(marksData) && marksData.length > 0) {
+      let currentMarketIv = Number.isFinite(Number(marketData.marketIv)) ? Number(marketData.marketIv) : null;
+      if (currentMarketIv == null && Array.isArray(marksData) && marksData.length > 0) {
         const ivValues = marksData
           .map(m => parseFloat(m.markIV))
           .filter(v => !isNaN(v) && v > 0);
         if (ivValues.length > 0) {
           const avgIV = ivValues.reduce((s, v) => s + v, 0) / ivValues.length;
           currentMarketIv = Math.round(avgIV * 100);
-          setMarketIv(currentMarketIv);
-          // Record IV history for Rank / Percentile (rolling 90-day, capped at 90)
-          try { recordIv(currentMarketIv); ensureBackfilledHistory(currentMarketIv); } catch {}
         }
       }
+      // Server value wins; only fall back to the chain average above.
+      setMarketIv(currentMarketIv);
 
-      // Derive IV Rank / Percentile from rolling history
-      let derivedIvRank = null;
-      let derivedIvPercentile = null;
-      if (currentMarketIv != null) {
-        try {
-          derivedIvRank = getIvRank(currentMarketIv);
-          derivedIvPercentile = getIvPercentile(currentMarketIv);
-        } catch {}
-      }
+      // IV Rank / Percentile come from the server (klines-based) — the same
+      // numbers the cron uses. There is no browser-local IV history anymore.
+      const derivedIvRank = Number.isFinite(Number(marketData.ivRank)) ? Number(marketData.ivRank) : null;
+      const derivedIvPercentile = Number.isFinite(Number(marketData.ivPercentile)) ? Number(marketData.ivPercentile) : null;
 
       const updatedMarketContext = {
         price: currentBtcPrice,
@@ -210,6 +201,7 @@ export default function App() {
         ivPercentile: derivedIvPercentile,
         dvol: marketData.dvol ?? null,
         vrp: marketData.vrp ?? null,
+        ivHistoryCount: Number.isFinite(Number(marketData.ivHistoryCount)) ? Number(marketData.ivHistoryCount) : null,
       };
       const candidateRegime = classifyMarketRegime(updatedMarketContext);
       regimeStateRef.current = stabilizeMarketRegime(candidateRegime, regimeStateRef.current, 3);
@@ -249,10 +241,9 @@ export default function App() {
           btcPrice: currentBtcPrice,
           optionMarks: Array.isArray(marksData) ? marksData : [],
           profileKey: autoProfile?.key,
+          equity: parsedAccount?.equity ?? accountInfo?.equity ?? null,
         });
-        if (triggered.length > 0) {
-          SoundFX.playWarningAlert();
-        }
+        
         for (const alert of triggered) {
           alertedIdsRef.current.add(alert.alertKey);
           savePersistedAlert(alert.alertKey, ALERT_STORAGE_KEY);
@@ -310,9 +301,7 @@ export default function App() {
 
         if (alertPrefs.enabled && opps.length > 0) {
           const newEntrySignals = checkEntryAlerts(opps, alertedEntryIdsRef.current, updatedMarketContext, parsedAccount, mappedPositions, alertPrefs);
-          if (newEntrySignals.length > 0) {
-            SoundFX.playSuccessChime();
-          }
+          
           for (const signal of newEntrySignals) {
             alertedEntryIdsRef.current.add(signal.alertKey);
             savePersistedAlert(signal.alertKey, ENTRY_STORAGE_KEY);
@@ -354,10 +343,7 @@ export default function App() {
       else if (e.key === "2") setTab("scanner");
       else if (e.key === "3") setTab("rules");
       else if (e.key === "4") setTab("backtest");
-      else if (e.key.toLowerCase() === "m") {
-        const muted = SoundFX.toggleMute();
-        setIsMuted(muted);
-      } else if (e.key.toLowerCase() === "p") {
+ else if (e.key.toLowerCase() === "p") {
         setPaperModalOpen(v => !v);
       } else if (e.key.toLowerCase() === "a") {
         setAlertModalOpen(v => !v);
@@ -373,8 +359,6 @@ export default function App() {
   const totalTheta = positions.reduce((s, p) => s + (Math.abs(p.theta) * (p.size || 1)), 0);
   const warnings   = positions.filter(p => p.status === "warning" || p.status === "danger").length;
   const capacity   = calculatePortfolioCapacity(accountInfo, positions, btcPrice, marketContext, opportunities);
-  const maxPain    = useMemo(() => calculateMaxPain(optionMarks, btcPrice), [optionMarks, btcPrice]);
-  const deltaHedge = useMemo(() => calculateDeltaHedge(positions, btcPrice), [positions, btcPrice]);
   const strategySummary = useMemo(
     () => evaluateStrategyGroups(positions, { btcPrice, profileKey: optimalProfile?.key }),
     [positions, btcPrice, optimalProfile]
@@ -464,31 +448,9 @@ export default function App() {
             </span>
           )}
 
-          {/* Sound FX Mute/Unmute Toggle */}
-          <button
-            onClick={() => {
-              const muted = SoundFX.toggleMute();
-              setIsMuted(muted);
-              if (!muted) SoundFX.playSuccessChime();
-            }}
-            title="Toggle Cyber SFX (Hotkey: M)"
-            style={{
-              background: isMuted ? T.bg2 : T.greenDim,
-              border: `1px solid ${isMuted ? T.border : T.greenMid}`,
-              color: isMuted ? T.textMuted : T.green,
-              borderRadius: 6, padding: "5px 10px", cursor: "pointer",
-              fontFamily: T.fontSans, fontSize: 11, fontWeight: 700,
-              display: "flex", alignItems: "center", gap: 5,
-              transition: "all 0.2s ease",
-            }}
-          >
-            <span>{isMuted ? "🔇 SFX OFF" : "🔊 SFX ON"}</span>
-          </button>
-
           {/* Paper Trading Sandbox Button */}
           <button
             onClick={() => {
-              SoundFX.playClick();
               setPaperModalOpen(true);
             }}
             title="Open Paper Trading Sandbox (Hotkey: P)"
@@ -518,7 +480,6 @@ export default function App() {
             <button
               id="alerts-toggle"
               onClick={() => {
-                SoundFX.playClick();
                 setAlertModalOpen(true);
               }}
               title="Configure 24/7 Alerts & Notification Filters (Hotkey: A)"
@@ -545,7 +506,6 @@ export default function App() {
             <button
               id="guide-toggle"
               onClick={() => {
-                SoundFX.playClick();
                 setShowOnboarding(true);
               }}
               title="Setup Guide & Options Desk Rules"
@@ -565,7 +525,6 @@ export default function App() {
             <button
               id="ai-analyst-toggle"
               onClick={() => {
-                SoundFX.playClick();
                 setAiChatOpen(true);
               }}
               title="Open Interactive AI Desk Analyst Chat (Hotkey: C)"
@@ -674,7 +633,6 @@ export default function App() {
           id="tab-positions"
           style={tabStyle("positions")}
           onClick={() => {
-            SoundFX.playClick();
             setTab("positions");
           }}
         >
@@ -685,7 +643,6 @@ export default function App() {
           id="tab-scanner"
           style={tabStyle("scanner")}
           onClick={() => {
-            SoundFX.playClick();
             setTab("scanner");
           }}
         >
@@ -696,17 +653,15 @@ export default function App() {
           id="tab-rules"
           style={tabStyle("rules")}
           onClick={() => {
-            SoundFX.playClick();
             setTab("rules");
           }}
         >
-          🛡️ RULES v3.0
+          🛡️ RULES v4.0
         </button>
         <button
           id="tab-backtest"
           style={tabStyle("backtest")}
           onClick={() => {
-            SoundFX.playClick();
             setTab("backtest");
           }}
         >
@@ -725,7 +680,6 @@ export default function App() {
             accountInfo={accountInfo}
             currentPositions={positions}
             optimalProfile={optimalProfile}
-            maxPain={maxPain}
             onAnalyzeStrangle={setAnalyzing}
             onOpenPayoff={(setup) => setPayoffSetup(setup)}
             onOpenPaperTrade={() => refreshPaperCount()}
@@ -744,86 +698,6 @@ export default function App() {
             <div style={{ padding: 40, textAlign: "center", color: T.textMuted, fontFamily: T.font, fontSize: 12 }}>ไม่มี open positions ในขณะนี้</div>
           ) : (
             <>
-              {deltaHedge && deltaHedge.available && (
-                <div style={{
-                  margin: "0 24px 16px",
-                  padding: "12px 18px",
-                  background: deltaHedge.urgency === "HEDGE_REQUIRED"
-                    ? `linear-gradient(135deg, ${T.redDim}, ${T.bg2})`
-                    : deltaHedge.urgency === "CAUTION"
-                    ? `linear-gradient(135deg, ${T.amberDim}, ${T.bg2})`
-                    : `linear-gradient(135deg, ${T.bg2}, ${T.bg1})`,
-                  border: `1px solid ${
-                    deltaHedge.urgency === "HEDGE_REQUIRED"
-                      ? T.red
-                      : deltaHedge.urgency === "CAUTION"
-                      ? T.amber
-                      : T.border
-                  }`,
-                  borderRadius: 10,
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: 12,
-                }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 18 }}>
-                      {deltaHedge.urgency === "HEDGE_REQUIRED" ? "🚨" : deltaHedge.urgency === "CAUTION" ? "⚠️" : "⚖️"}
-                    </span>
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span style={{
-                          fontFamily: T.font,
-                          fontWeight: 800,
-                          fontSize: 12,
-                          color: deltaHedge.urgency === "HEDGE_REQUIRED" ? T.red : deltaHedge.urgency === "CAUTION" ? T.amber : T.green,
-                          letterSpacing: 1,
-                        }}>
-                          DELTA HEDGING ASSISTANT: {deltaHedge.urgency}
-                        </span>
-                        <span style={{
-                          background: T.bg1,
-                          border: `1px solid ${T.border}`,
-                          borderRadius: 4,
-                          padding: "1px 6px",
-                          fontFamily: T.font,
-                          fontSize: 11,
-                          color: T.textPrimary,
-                        }}>
-                          Net {deltaHedge.netDelta > 0 ? "+" : ""}{deltaHedge.netDelta} Δ
-                        </span>
-                      </div>
-                      <div style={{ color: T.textSecondary, fontSize: 11, fontFamily: T.fontSans, marginTop: 3 }}>
-                        {deltaHedge.statusText}
-                      </div>
-                    </div>
-                  </div>
-
-                  {deltaHedge.hedgeAction !== "NEUTRAL" && deltaHedge.hedgeQtyBtc > 0 && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span style={{
-                        background: deltaHedge.hedgeAction === "SHORT" ? `${T.red}25` : `${T.green}25`,
-                        color: deltaHedge.hedgeAction === "SHORT" ? T.red : T.green,
-                        border: `1px solid ${deltaHedge.hedgeAction === "SHORT" ? T.red : T.green}60`,
-                        borderRadius: 6,
-                        padding: "5px 10px",
-                        fontFamily: T.font,
-                        fontSize: 11,
-                        fontWeight: 800,
-                      }}>
-                        REBALANCE: {deltaHedge.hedgeAction} {deltaHedge.hedgeQtyBtc} BTCUSDT PERP
-                      </span>
-                      {deltaHedge.hedgeNotionalUsd > 0 && (
-                        <span style={{ color: T.textMuted, fontSize: 10, fontFamily: T.font }}>
-                          (~${deltaHedge.hedgeNotionalUsd.toLocaleString()})
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
               {strategySummary.packages.length > 0 && (
                 <div style={{ margin: "0 24px 16px", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 10 }}>
                   {strategySummary.packages.map(pkg => {
@@ -899,6 +773,7 @@ export default function App() {
                       btcPrice={btcPrice}
                       optionMarks={optionMarks}
                       profileKey={optimalProfile?.key}
+                      equity={accountInfo?.equity ?? null}
                       onAnalyze={setAnalyzing}
                       onOpenPayoff={(setup) => setPayoffSetup(setup)}
                     />
@@ -917,53 +792,56 @@ export default function App() {
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
               <span style={{ fontSize: 16 }}>🛡️</span>
               <span style={{ color: T.green, fontFamily: T.font, fontWeight: 700, fontSize: 13, letterSpacing: 2 }}>
-                BTC OPTION DESK — PRODUCTION TRADING RULES & MARKET REGIME SPECIFICATION v3.0
+                BTC OPTION DESK — PRODUCTION TRADING RULES & MARKET REGIME SPECIFICATION v4.0
               </span>
             </div>
             <div style={{ color: T.textSecondary, fontSize: 13, lineHeight: 1.6, fontFamily: "'Inter', sans-serif" }}>
-              ระบบถูกออกแบบเพื่อสร้าง <strong>Optimal Capital Velocity & High Yield Harvesting</strong> โดยมี 3 Risk Profiles ให้เลือกใช้ตามสภาวะตลาด พร้อมระบบคุม Tail Risk, Margin 30% Caution และ 35% Hard Cap
+              v4.0 เปลี่ยนจาก <strong>เก็บพรีเมียมเยอะแต่ขาดทุนใหญ่</strong> มาเป็น <strong>Defined-Risk + Exit ที่คณิตศาสตร์ไปรอด</strong>: TP 60% ของcredit, Stop 1.0× credit และจำกัดขาดทุนต่อไม้ไม่เกิน 0.75% ของ equity
             </div>
           </div>
 
           {[
             {
-              title: "1. RISK & YIELD PROFILES (เลือกระดับผลตอบแทนตามสภาวะตลาด)",
+              title: "1. DEFINED-RISK FIRST (ค่าเริ่มต้นของระบบ)",
               color: T.green,
               items: [
-                "🛡️ CONSERVATIVE: Delta 0.14–0.19 | DTE 18–25 วัน | TP 50% | เน้นระยะห่าง Strike และลด Gamma Risk",
-                "⚡ BALANCED ALPHA (Theta Fast): Delta 0.18–0.25 | DTE 10–16 วัน | TP 35% | Theta ละลายไว ปิดเร็วหมุนเร็ว (ใช้จริงตอนนี้)",
-                "🔥 HIGH YIELD HUNTER: Delta 0.23–0.30 | DTE 7–14 วัน | TP 50% | Premium สูงพร้อม Gamma/Tail Risk สูงขึ้น",
+                "🟢 Put Credit Spread: ขาย Put + ซื้อ Put wing ด้านล่าง — ขาดทุนสูงสุดถูกล็อกไว้ล่วงหน้า",
+                "🦅 Iron Condor: Strangle + wing ทั้งสองข้าง — ใช้ในโซน RANGE + HIGH IV",
+                "⛔ Naked Short Put / Strangle ถูกปิดเป็นค่าเริ่มต้น (เปิดได้เฉพาะ override ใน strategyConfig และลดขนาดเหลือ 50%)",
               ],
             },
             {
-              title: "2. FAST THETA DECAY & DYNAMIC TP (การเร่งรอบหมุนเงินทุน)",
+              title: "2. EXIT MATH ที่ไปรอด (TP / SL)",
               color: T.blue,
               items: [
-                "Dynamic Take Profit: ปิดทำกำไรเมื่อถึงเป้าหมาย 35% เพื่อปลดล็อค Margin ไปเปิดสัญญาใหม่ (หมุนเร็วขึ้น 30%)",
-                "Quick TP Velocity: ปิดทำกำไรเมื่อได้ 30% ภายใน 4 วันแรก (Capital Velocity Booster)",
-                "DTE Exit (Gamma Defense): ปิด Position ทันทีเมื่อเหลือ DTE ≤ 2 วัน (ห้ามถือลุ้นจนหมดอายุ)",
+                "Take Profit 60% ของ credit ที่เก็บได้ (เดิม 35% ซึ่งทำให้ risk:reward กลับหัว)",
+                "TP1 50% ปิดครึ่งแล้วเลื่อน Stop ไป Breakeven, Trailing lock เริ่มที่ +40% และยอมถอยได้ 15 จุด",
+                "Hard Stop 1.0× credit แต่ไม่เกิน risk budget 0.75% ของ equity ต่อไม้",
+                "Breakeven Stop: เคยกำไร +30% แล้วไหลลง ≤ 5% ให้ปิดกันทุน",
+                "DTE Exit: ปิดเมื่อเหลือ ≤ 2 วัน, Tighten stop ในโซน Gamma (DTE ≤ 5)",
               ],
             },
             {
-              title: "3. POSITION & PORTFOLIO SIZING (การจำกัดขนาดไม้และความเสี่ยง)",
+              title: "3. ENTRY ที่มี EXPECTANCY (พรีเมียมต้องคุ้ม)",
               color: T.purple,
               items: [
-                "Per Position Allocation: Maximum 3.5% ของพอร์ตต่อชุด",
-                "Total Margin Usage: เป้าหมายปกติ 10–30% / ช่วง 30–35% ลดขนาดใหม่ 50% / 35% เป็น Absolute Cap",
-                "Total Portfolio Risk: Worst-Case Stress Risk รวมทุก Position ห้ามเกิน 10% ของพอร์ต",
-                "Net Portfolio Delta: |Net Delta| ≤ 0.18 BTC ต่อ 1 BTC NAV (หากเกิน 0.25 → NO NEW ENTRY)",
+                "VRP ≥ 5 vol points (DVOL − RV30) หรือ IV Rank ≥ 35% จาก klines จริงรายวัน",
+                "Bid/Ask spread ทุกขา ≤ 3% และ volume > 0 — สภาพคล่องต้องซื้อขายได้จริง",
+                "DTE 8–28 วัน (Preferred 10–16) และ Delta 0.18–0.25 ต่อขา",
+                "Market Regime Gate: CRISIS / BREAKOUT / BEAR / RANGE_LOW_IV = NO_TRADE",
               ],
             },
             {
-              title: "4. STOP LOSS & DELTA DEFENSE (วินัย 100%)",
+              title: "4. PORTFOLIO & DRAWDOWN",
               color: T.red,
               items: [
-                "Hard Stop Loss: Cut Loss เด็ดขาดทันทีเมื่อ Loss ≥ 2.0× Original Premium (ขาดทุนรวม 200%)",
-                "Delta Warning: Delta ≥ 0.38 → Defensive Review",
-                "Delta Action Level: Delta ≥ 0.65 → CLOSE ทันที หรือ Execute Approved Roll (สูงสุด 1 ครั้ง)",
+                "Margin 30% Caution / 35% Hard Cap ของ equity",
+                "Portfolio stress loss (Delta-Gamma) ห้ามเกิน 10% ของพอร์ต",
+                "Net Delta / 1 BTC NAV: warning 0.18, hard limit 0.25 (ไม่มีคำแนะนำเทรด Futures แล้ว — read-only)",
+                "Daily loss 3.5% = หยุดเปิดไม้ใหม่, Monthly loss 15% = หยุดทั้งเดือน",
               ],
             },
-          ].map(({ title, color, items }) => (
+                      ].map(({ title, color, items }) => (
             <div key={title} style={{ background: T.bg2, border: `1px solid ${color}33`, borderLeft: `4px solid ${color}`, borderRadius: 8, padding: 18 }}>
               <div style={{ color, fontFamily: T.font, fontWeight: 700, fontSize: 12, letterSpacing: 1.5, marginBottom: 14 }}>{title}</div>
               {items.map((it, i) => (
@@ -1034,7 +912,6 @@ export default function App() {
         <button
           id="floating-ai-trigger"
           onClick={() => {
-            SoundFX.playClick();
             setAiChatOpen(true);
           }}
           title="Chat with AI Desk Analyst (Hotkey: C)"
@@ -1085,8 +962,6 @@ export default function App() {
         accountInfo={accountInfo}
         positions={positions}
         opportunities={opportunities}
-        maxPain={maxPain}
-        deltaHedge={deltaHedge}
       />
 
       {/* ── Global styles ────────────────────────────────────────────────────── */}

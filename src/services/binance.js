@@ -58,8 +58,9 @@ export function mapBinancePosition(raw, mark = {}) {
   const calculatedPnl = side === "Short" ? (premium - currentPrice) : (currentPrice - premium);
   const pnl = !isNaN(rawPnl) ? Math.round(rawPnl * 100) / 100 : Math.round(calculatedPnl * 100) / 100;
 
-  // Optional open/update timestamp from Binance payload
-  const openTimeRaw = Number(raw.time ?? raw.createTime ?? raw.openTime ?? raw.updateTime ?? 0);
+  // Optional open timestamp from the Binance payload. `updateTime` is a
+  // position update, not an entry time, so it must not be used here.
+  const openTimeRaw = Number(raw.time ?? raw.createTime ?? raw.openTime ?? 0);
   const openTime = Number.isFinite(openTimeRaw) && openTimeRaw > 1e11 ? openTimeRaw : null;
   const daysHeld = openTime ? Math.max(0, (Date.now() - openTime) / 86400000) : null;
 

@@ -6,7 +6,6 @@ import { sendTelegram } from "../services/alerts.js";
 import { calculatePositionSize } from "../services/sizing.js";
 import { evaluateEntryRules } from "../services/rulesEngine.js";
 import { openPaperTrade } from "../services/paperTrading.js";
-import { SoundFX } from "../services/soundFx.js";
 import { RISK_PROFILES } from "../config/strategyConfig.js";
 import { determineOptimalMarketProfile } from "../services/scanner.js";
 
@@ -18,7 +17,6 @@ export function ScannerTab({
   accountInfo,
   currentPositions = [],
   optimalProfile = null,
-  maxPain = null,
   onAnalyzeStrangle,
   onOpenPayoff,
   onOpenPaperTrade,
@@ -42,7 +40,6 @@ export function ScannerTab({
   const isBearishRegime = regime?.regime === "BEAR_TREND";
 
   const handleSendTelegram = async (opp) => {
-    SoundFX.playClick();
     setSentMap(prev => ({ ...prev, [opp.id]: "sending" }));
     try {
       const signalType = opp.strategy === "SHORT_PUT"
@@ -53,17 +50,14 @@ export function ScannerTab({
         ? "iron_condor_signal"
         : "strangle_signal";
       await sendTelegram(signalType, opp);
-      SoundFX.playSuccessChime();
       setSentMap(prev => ({ ...prev, [opp.id]: "sent" }));
       setTimeout(() => setSentMap(prev => ({ ...prev, [opp.id]: null })), 4000);
     } catch {
-      SoundFX.playWarningAlert();
       setSentMap(prev => ({ ...prev, [opp.id]: "error" }));
     }
   };
 
   const handleSimulate = (opp, size) => {
-    SoundFX.playSuccessChime();
     openPaperTrade(opp, size);
     setSimulatedFeedback(opp.id);
     setTimeout(() => setSimulatedFeedback(null), 3500);
@@ -71,17 +65,14 @@ export function ScannerTab({
   };
 
   const toggleChecklist = (id) => {
-    SoundFX.playClick();
     setExpandedChecklist(prev => ({ ...prev, [id]: !prev[id] }));
   };
   const toggleCard = (id) => {
-    SoundFX.playClick();
     setExpandedCard(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
   const handleHighlight = useCallback((id) => {
     setHighlightId(id);
-    SoundFX.playClick();
     const el = document.getElementById(`opp-${id}`);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
     setTimeout(() => setHighlightId(null), 2200);
@@ -246,45 +237,12 @@ export function ScannerTab({
         * Annualized ROM ประมาณจาก Mark Price + Margin สมมติ 15–18% ยังไม่รวม spread/slippage/fees — ตรวจราคาจริงบน Binance ก่อนส่งคำสั่ง
       </div>
 
-      {/* ── Max Pain Pinning Point Banner ───────────────────────────────── */}
-      {maxPain && maxPain.available && (
-        <div style={{
-          background: `linear-gradient(90deg, ${T.bg2}, #0d1624)`,
-          border: `1px solid ${T.blue}40`,
-          borderRadius: 10,
-          padding: "10px 16px",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 8,
-          boxShadow: `0 4px 12px rgba(0,0,0,0.2)`,
-        }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span style={{ fontSize: 16 }}>🎯</span>
-            <div>
-              <span style={{ color: T.textPrimary, fontFamily: T.fontSans, fontWeight: 800, fontSize: 12, letterSpacing: 0.5 }}>
-                OPTIONS MAX PAIN:
-              </span>{" "}
-              <span style={{ color: T.blue, fontFamily: T.font, fontWeight: 900, fontSize: 14 }}>
-                {maxPain.formattedMaxPain}
-              </span>{" "}
-              <span style={{ color: maxPain.distancePct >= 0 ? T.green : T.red, fontFamily: T.font, fontSize: 11, fontWeight: 700 }}>
-                ({maxPain.distancePct > 0 ? "+" : ""}{maxPain.distancePct}% vs Spot)
-              </span>
-            </div>
-          </div>
-          <div style={{ color: T.textMuted, fontSize: 10, fontFamily: T.fontSans }}>
-            จุดที่ฝั่งซื้อ Option มีมูลค่าต่ำสุดรวม (Strike Pinning สถิติในวันหมดอายุ 08:00 UTC)
-          </div>
-        </div>
-      )}
-
       {/* ── Strategy Filter + Sort Toggle ───────────────────────────────── */}
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", background: T.bg1, padding: 5, borderRadius: 10, border: `1px solid ${T.border}`, flex: 1 }}>
           {[
             { key: "AUTO", label: `🧭 AUTO${regime?.isNoTrade ? " — NO_TRADE" : isBullishRegime ? " — BULL" : ""}`, color: regime?.isNoTrade ? T.red : T.green },
+            { key: "PUT_CREDIT_SPREAD", label: "🟢 PUT SPREAD", color: T.green },
             { key: "IRON_CONDOR", label: "🦅 IRON CONDOR (CAPPED)", color: "#38bdf8" },
             { key: "SHORT_PUT", label: "🟢 SHORT PUT", color: T.green },
             { key: "SKEWED_STRANGLE", label: "⚡ SKEWED", color: T.blue },
@@ -293,7 +251,7 @@ export function ScannerTab({
           ].map(tab => {
             const isActive = strategyFilter === tab.key;
             return (
-              <button key={tab.key} onClick={() => { SoundFX.playClick(); setStrategyFilter(tab.key); }}
+              <button key={tab.key} onClick={() => { setStrategyFilter(tab.key); }}
                 style={{
                   padding: "6px 10px", borderRadius: 7,
                   border: `1px solid ${isActive ? tab.color : "transparent"}`,
@@ -311,7 +269,7 @@ export function ScannerTab({
             ["premium", "💰 Premium"],
             ["breach", "📍 Closest Breach"],
           ].map(([key, label]) => (
-            <button key={key} onClick={() => { SoundFX.playClick(); setSortMode(key); }}
+            <button key={key} onClick={() => { setSortMode(key); }}
               style={{
                 padding: "5px 10px", borderRadius: 6, fontFamily: T.fontSans, fontSize: 11, fontWeight: 700, cursor: "pointer",
                 background: sortMode === key ? T.bg2 : "transparent",
@@ -567,7 +525,7 @@ export function ScannerTab({
                             const isRec = sizing.recommendedLot?.size === lot.size && !evaluation.isBlocked;
                             return (
                               <button key={lot.size} disabled={!lot.canAfford}
-                                onClick={() => { SoundFX.playClick(); setSelectedSize(prev => ({ ...prev, [opp.id]: lot.size })); }}
+                                onClick={() => { setSelectedSize(prev => ({ ...prev, [opp.id]: lot.size })); }}
                                 style={{
                                   padding: "4px 8px", borderRadius: 5, cursor: "pointer", fontFamily: T.font, fontSize: 10, fontWeight: 700,
                                   background: isSelected ? (lot.canAfford ? T.greenDim : T.redDim) : T.bg1,
@@ -600,7 +558,7 @@ export function ScannerTab({
 
                 {/* Action buttons */}
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: "auto" }}>
-                  <button onClick={() => { SoundFX.playClick(); onOpenPayoff?.({ ...opp, suggestedSize: chosenSize }); }}
+                  <button onClick={() => { onOpenPayoff?.({ ...opp, suggestedSize: chosenSize }); }}
                     style={{ background: T.bg2, border: `1px solid ${T.blue}33`, color: T.blue, borderRadius: 7, padding: "7px 8px", cursor: "pointer", fontFamily: T.fontSans, fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}>
                     <span>📊</span> PAYOFF
                   </button>
@@ -608,7 +566,7 @@ export function ScannerTab({
                     style={{ background: isSimulated ? T.green : `linear-gradient(135deg, ${T.purpleDim}, ${T.bg2})`, border: `1px solid ${isSimulated ? T.green : T.purple}44`, color: isSimulated ? "#05080c" : T.purple, borderRadius: 7, padding: "7px 8px", cursor: "pointer", fontFamily: T.fontSans, fontSize: 11, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}>
                     <span>⚡</span> {isSimulated ? "✓ SIMULATED" : "PAPER TRADE"}
                   </button>
-                  <button onClick={() => { SoundFX.playClick(); onAnalyzeStrangle(opp); }}
+                  <button onClick={() => { onAnalyzeStrangle(opp); }}
                     style={{ background: T.greenDim, border: `1px solid ${T.greenMid}`, color: T.green, borderRadius: 7, padding: "7px 8px", cursor: "pointer", fontFamily: T.fontSans, fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}>
                     <span>🧠</span> AI ANALYZE
                   </button>

@@ -1,13 +1,48 @@
 import { STRATEGY_CONFIG, RISK_PROFILES } from "../config/strategyConfig.js";
 
 /**
- * Resolve effective Take Profit % based on active risk profile (fallback to STRATEGY_CONFIG.exit.mainTpPct).
+ * Resolve the default Take Profit % for NEW entries (fallback to STRATEGY_CONFIG.exit.mainTpPct).
+ *
+ * Open positions must never call this again: the target is snapshotted on the
+ * position at entry (see buildExitSnapshot) so TP/SL cannot drift when the
+ * market regime or account margin changes mid-trade.
  */
 export function resolveTargetTpPct(profileKey = null, cfg = STRATEGY_CONFIG) {
   if (profileKey && RISK_PROFILES[profileKey]?.takeProfitPct != null) {
     return RISK_PROFILES[profileKey].takeProfitPct;
   }
-  return cfg.exit?.mainTpPct ?? 35;
+  return cfg.exit?.mainTpPct ?? 60;
+}
+
+/**
+ * Snapshot the exit plan for a new position. Store the returned object on the
+ * trade/position so every path (browser, cron, paper, backtest) exits on the
+ * same rules no matter how the market moves after entry.
+ */
+export function buildExitSnapshot({ strategy = "SHORT_PUT", premium = 0, maxRisk = 0, equity = 0, cfg = STRATEGY_CONFIG } = {}) {
+  const credit = Number(premium) || 0;
+  const stopMultiple = cfg.exit?.stopLossMultipleByStrategy?.[strategy] ?? cfg.exit?.hardStopLossMultiplier ?? 1.0;
+  let stopLossUsd = credit * stopMultiple;
+  if (strategy === "IRON_CONDOR" && Number(maxRisk) > 0) {
+    stopLossUsd = Math.min(stopLossUsd, Number(maxRisk) * ((cfg.exit?.condorMaxRiskStopPct ?? 50) / 100));
+  }
+  const riskBudgetUsd = Number(equity) > 0 ? (Number(equity) * (cfg.sizing?.riskBudgetPctPerTrade ?? 0.75)) / 100 : 0;
+  if (riskBudgetUsd > 0 && riskBudgetUsd < stopLossUsd) stopLossUsd = riskBudgetUsd;
+  return {
+    targetTpPct: resolveTargetTpPct(null, cfg),
+    tp1Pct: cfg.exit?.tp1Pct ?? 50,
+    stopMultiple,
+    stopLossUsd: Math.round(stopLossUsd * 100) / 100,
+    riskBudgetUsd: Math.round(riskBudgetUsd * 100) / 100,
+  };
+}
+
+/** Break-even win rate implied by a TP/SL pair, as a 0-1 ratio. */
+export function breakevenWinRate(tpPct, stopPctOfCredit) {
+  const tp = Number(tpPct);
+  const sl = Number(stopPctOfCredit);
+  if (!Number.isFinite(tp) || !Number.isFinite(sl) || tp <= 0 || sl <= 0) return null;
+  return Math.round((sl / (sl + tp)) * 1000) / 1000;
 }
 
 /**
@@ -84,15 +119,15 @@ export function calculatePositionMetrics(pos, btcPrice = 0, options = {}) {
     }
   }
 
-  // Target TP & SL calculations
-  const baseTpPct = resolveTargetTpPct(profileKey, cfg);
-  const tp1Pct = cfg.exit?.tp1Pct ?? 25;
+  // Target TP & SL calculations.
+  // Open positions use the snapshot taken at entry, never a live regime lookup.
+  const snapshotTpPct = Number(pos?.targetTpPct);
+  const baseTpPct = snapshotTpPct > 0 ? snapshotTpPct : resolveTargetTpPct(null, cfg);
+  const snapshotTp1Pct = Number(pos?.tp1Pct);
+  const tp1Pct = snapshotTp1Pct > 0 ? snapshotTp1Pct : (cfg.exit?.tp1Pct ?? 50);
   const tp1ClosePct = cfg.exit?.tp1ClosePct ?? 50;
   const daysHeld = options.daysHeld ?? pos?.daysHeld ?? null;
-  const quickTpDays = cfg.exit?.quickTpDays ?? 4;
-  const quickTpPct = cfg.exit?.quickTpPct ?? 30;
-  const isQuickTpWindow = daysHeld != null && Number.isFinite(daysHeld) && daysHeld <= quickTpDays;
-  const activeTpPct = isQuickTpWindow ? Math.min(baseTpPct, quickTpPct) : baseTpPct;
+  const activeTpPct = baseTpPct;
 
   const inferredStrategy = pos?.strategy || (isShort ? (isCall ? "SHORT_CALL" : "SHORT_PUT") : "SINGLE");
   const slMultiplier = resolveStopMultiplier(pos?.dte, cfg, inferredStrategy);
@@ -100,20 +135,30 @@ export function calculatePositionMetrics(pos, btcPrice = 0, options = {}) {
 
   // Dollar loss allowed before the stop fires. Short premium is measured
   // against credit received; defined-risk spreads are capped by max risk.
-  let slLossUsd = isShort
-    ? premium * slMultiplier
-    : premium * ((cfg.exit?.longStopLossPct ?? 50) / 100);
-  let slLossLimitPct = isShort
-    ? slMultiplier * 100
-    : (cfg.exit?.longStopLossPct ?? 50);
+  const snapshotStopUsd = Number(pos?.stopLossUsd);
+  let slLossUsd = snapshotStopUsd > 0
+    ? snapshotStopUsd
+    : (isShort
+        ? premium * slMultiplier
+        : premium * ((cfg.exit?.longStopLossPct ?? 50) / 100));
 
   if (isShort && inferredStrategy === "IRON_CONDOR" && maxRisk > 0 && premium > 0) {
     const riskStopUsd = maxRisk * ((cfg.exit?.condorMaxRiskStopPct ?? 50) / 100);
-    if (riskStopUsd < slLossUsd) {
-      slLossUsd = riskStopUsd;
-      slLossLimitPct = (riskStopUsd / premium) * 100;
-    }
+    if (riskStopUsd < slLossUsd) slLossUsd = riskStopUsd;
   }
+
+  // Hard per-trade risk budget: no single trade may lose more than
+  // riskBudgetPctPerTrade% of equity, whatever the credit multiple says.
+  const equity = Number(options.equity ?? pos?.equity ?? 0);
+  const riskBudgetUsd = equity > 0 ? (equity * (cfg.sizing?.riskBudgetPctPerTrade ?? 0.75)) / 100 : 0;
+  let riskCapped = false;
+  if (riskBudgetUsd > 0 && riskBudgetUsd < slLossUsd) {
+    slLossUsd = riskBudgetUsd;
+    riskCapped = true;
+  }
+  let slLossLimitPct = premium > 0
+    ? (slLossUsd / premium) * 100
+    : (isShort ? slMultiplier * 100 : (cfg.exit?.longStopLossPct ?? 50));
 
   // Per-contract Limit Prices for placing orders on Binance Options
   let tpLimitPrice = null;
@@ -178,10 +223,10 @@ export function calculatePositionMetrics(pos, btcPrice = 0, options = {}) {
     baseTpPct,
     tp1Pct,
     tp1ClosePct,
-    quickTpPct,
-    quickTpDays,
-    isQuickTpWindow,
     slMultiplier,
+    riskBudgetUsd: Math.round(riskBudgetUsd * 100) / 100,
+    riskCapped,
+    daysHeld,
     slLossUsd: Math.round(slLossUsd * 100) / 100,
     slLossLimitPct: Math.round(slLossLimitPct * 10) / 10,
     maxRisk,
@@ -238,7 +283,11 @@ export function groupStrategyPackages(positions = [], btcPrice = 0, options = {}
     }, 0);
 
     const netPnl = legs.reduce((s, l) => s + (Number(l.pnl) || 0), 0);
-    const netDelta = legs.reduce((s, l) => s + (Number(l.positionDelta) ?? ((Number(l.delta) || 0) * (Number(l.size) || 1))), 0);
+    const netDelta = legs.reduce((s, l) => {
+      const positionDelta = Number(l.positionDelta);
+      if (Number.isFinite(positionDelta)) return s + positionDelta;
+      return s + (Number(l.delta) || 0) * (Number(l.size) || 1);
+    }, 0);
     const netTheta = legs.reduce((s, l) => {
       const isShort = !String(l.type || "").toLowerCase().includes("long");
       return s + (Math.abs(Number(l.theta) || 0) * (Number(l.size) || 1) * (isShort ? 1 : -1));
@@ -266,7 +315,9 @@ export function groupStrategyPackages(positions = [], btcPrice = 0, options = {}
     }
 
     const netProfitPct = netCredit > 0 ? (netPnl / netCredit) * 100 : 0;
-    const tpTargetPct = resolveTargetTpPct(options.profileKey, options.config || STRATEGY_CONFIG);
+    // Package target follows the legs' entry snapshot when one exists.
+    const legTpPct = legs.map(l => Number(l.targetTpPct)).find(v => v > 0);
+    const tpTargetPct = legTpPct > 0 ? legTpPct : resolveTargetTpPct(null, options.config || STRATEGY_CONFIG);
     const lossVsMaxRiskPct = definedMaxRisk && definedMaxRisk > 0 && netPnl < 0
       ? (Math.abs(netPnl) / definedMaxRisk) * 100
       : null;
@@ -370,7 +421,7 @@ export function findBestRollTarget(pos, optionMarks = [], btcPrice = 0) {
 /**
  * Unified Exit Evaluator (used by utils.js, alerts.js, rulesEngine.js, cron.js, UI).
  * Produces backward-compatible fields (`state`, `level`, `stopMultiple`, `pnlUsd`, `profitPct`,
- * `tp1Pct`, `tp2Pct`, `quickTpPct`, `breakevenMarkPerUnit`, `dteStop`, `dteReview`, `delta`)
+ * `tp1Pct`, `tp2Pct`, `breakevenMarkPerUnit`, `dteStop`, `dteReview`, `delta`)
  * plus rich metrics (`metrics`, `rollTarget`, `tacticalAction`, `reason`).
  */
 export function evaluateExit(pos, context = {}) {
@@ -379,6 +430,7 @@ export function evaluateExit(pos, context = {}) {
     config: cfg,
     profileKey: context.profileKey || null,
     daysHeld: context.daysHeld ?? pos.daysHeld ?? null,
+    equity: context.equity ?? pos.equity ?? null,
   });
 
   const absDelta = Math.abs(Number(pos?.delta) || 0);
@@ -386,7 +438,7 @@ export function evaluateExit(pos, context = {}) {
   const rollCount = pos?.rollCount || 0;
   const dteStop = cfg.exit?.dteStop ?? 2;
   const dteReview = cfg.exit?.dteReview ?? 4;
-  const peakProfitPct = context.peakProfitPct ?? null;
+  const peakProfitPct = context.peakProfitPct ?? pos.peakProfitPct ?? null;
   const isProtectedWing = Boolean(context.isProtectedWing);
   const rollTarget = context.rollTarget || null;
 
@@ -407,7 +459,6 @@ export function evaluateExit(pos, context = {}) {
     pnlUsd: metrics.markPnl,
     profitPct: metrics.profitPct,
     effectivePct,
-    quickTpPct: metrics.quickTpPct,
     tp2Pct: metrics.baseTpPct,
     tp1Pct: metrics.tp1Pct,
     tp1ClosePct: metrics.tp1ClosePct,
@@ -461,18 +512,7 @@ export function evaluateExit(pos, context = {}) {
     };
   }
 
-  // 2. Quick TP (30% within <= 4 days) or Full TP2 (35% / profile target)
-  if (metrics.isQuickTpWindow && effectivePct >= metrics.quickTpPct) {
-    return {
-      ...base,
-      state: "QUICK_TP",
-      level: "healthy",
-      label: `⚡ QUICK TP (${effectivePct.toFixed(0)}% ภายใน <= ${metrics.quickTpDays} วัน)`,
-      tacticalAction: `ปิดทำกำไร Quick TP (${effectivePct.toFixed(1)}%) เพื่อเร่งรอบหมุนเงินทุน`,
-      reason: `⚡ QUICK TAKE PROFIT: กำไร ${effectivePct.toFixed(1)}% ภายใน <= ${metrics.quickTpDays} วัน — ปิดหมุนรอบทันที`,
-    };
-  }
-
+  // 2. Full TP2 (60% of credit)
   if (effectivePct >= metrics.baseTpPct) {
     return {
       ...base,

@@ -1,7 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { T } from "../tokens.js";
 import { fmtUSD, pnlColor } from "../utils.js";
-import { SoundFX } from "../services/soundFx.js";
 import {
   loadPaperTrades,
   closePaperTrade,
@@ -41,15 +40,13 @@ export function PaperTradingDrawer({
 
   const handleClose = (trade) => {
     const pnl = Number(trade.currentPnl) || 0;
-    if (pnl >= 0) SoundFX.playSuccessChime();
-    else SoundFX.playWarningAlert();
+    
     const updated = closePaperTrade(trade.id, trade.recommendedExit || (pnl >= 0 ? "MANUAL_PROFIT_TAKE" : "MANUAL_STOP_LOSS"));
     setTrades(updated);
   };
 
   const handleClear = () => {
     if (window.confirm("ยืนยันล้างประวัติการจำลองเทรดทั้งหมด?")) {
-      SoundFX.playClick();
       clearAllPaperTrades();
       setTrades([]);
     }
@@ -104,7 +101,6 @@ export function PaperTradingDrawer({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <button
               onClick={() => {
-                SoundFX.playClick();
                 setAutoExit(v => !v);
               }}
               title="เปิด/ปิดระบบ Auto Take Profit & Auto Stop Loss อัตโนมัติ"
@@ -124,7 +120,6 @@ export function PaperTradingDrawer({
             </button>
             <button
               onClick={() => {
-                SoundFX.playClick();
                 onClose?.();
               }}
               style={{
@@ -306,7 +301,6 @@ export function PaperTradingDrawer({
           <div style={{ marginLeft: "auto" }}>
             <button
               onClick={() => {
-                SoundFX.playClick();
                 onClose?.();
               }}
               style={{

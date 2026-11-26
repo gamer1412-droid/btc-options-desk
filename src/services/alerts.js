@@ -229,6 +229,7 @@ export function checkAlerts(positions, alertedIds, prefs = DEFAULT_ALERT_PREFERE
       ...context,
       peakProfitPct: context.peakProfitPct ?? tracked.peakProfitPct ?? null,
       daysHeld: context.daysHeld ?? pos.daysHeld ?? tracked.daysHeld ?? null,
+      equity: context.equity ?? null,
       isProtectedWing: protectedWingIds.has(pos.id),
       rollTarget,
     });
@@ -276,7 +277,7 @@ export function checkAlerts(positions, alertedIds, prefs = DEFAULT_ALERT_PREFERE
 
     // 2. Full take profit / Quick TP
     if (prefs.takeProfit && (exit.state === "TP2" || exit.state === "QUICK_TP")) {
-      const target = exit.state === "QUICK_TP" ? exit.quickTpPct : exit.tp2Pct;
+      const target = exit.tp2Pct;
       emit(
         key(`${exit.state}_${target}`),
         "TAKE_PROFIT",

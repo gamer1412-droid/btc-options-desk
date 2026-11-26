@@ -48,6 +48,17 @@ export function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+// ─── Chat renderer ───────────────────────────────────────────────────────────
+// Chat answers are plain conversation: keep the line breaks and bold, but do
+// not turn words into badge/pill HTML (that made every reply look templated).
+export function renderChatHtml(rawText) {
+  if (!rawText) return "";
+  return escapeHtml(rawText)
+    .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code style=\"background:" + T.bg3 + ";padding:1px 5px;border-radius:4px;font-size:12px\">$1</code>")
+    .replace(/\n/g, "<br/>");
+}
+
 // ─── Markdown-lite renderer (safe subset only) ───────────────────────────────
 // Used in AnalysisPanel to render AI text without XSS risk.
 // Only injects HTML for patterns WE define — not from raw AI output.

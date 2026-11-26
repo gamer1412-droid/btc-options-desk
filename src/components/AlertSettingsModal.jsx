@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { T } from "../tokens.js";
-import { SoundFX } from "../services/soundFx.js";
 import {
   getAlertPreferences,
   saveAlertPreferences,
@@ -26,7 +25,6 @@ export function AlertSettingsModal({
   if (!isOpen) return null;
 
   const handleToggle = (key) => {
-    SoundFX.playClick();
     const updated = { ...prefs, [key]: !prefs[key] };
     setPrefs(updated);
     saveAlertPreferences(updated);
@@ -34,16 +32,13 @@ export function AlertSettingsModal({
   };
 
   const handleTestAlert = async () => {
-    SoundFX.playClick();
     setTestStatus("loading");
     setActionError(null);
     const res = await sendTelegram("test");
     if (res && res.ok) {
-      SoundFX.playSuccessChime();
       setTestStatus("ok");
       setActionError(null);
     } else {
-      SoundFX.playWarningAlert();
       setTestStatus("error");
       setActionError(res?.error || "ไม่สามารถส่งข้อความได้ กรุณาตรวจสอบการเชื่อมต่อ");
     }
@@ -51,17 +46,14 @@ export function AlertSettingsModal({
   };
 
   const handleSendBriefing = async () => {
-    SoundFX.playClick();
     setBriefingStatus("loading");
     setActionError(null);
     const briefingData = buildDailyBriefingData(positions, marketContext, accountInfo);
     const res = await sendTelegram("daily_briefing", briefingData);
     if (res && res.ok) {
-      SoundFX.playSuccessChime();
       setBriefingStatus("ok");
       setActionError(null);
     } else {
-      SoundFX.playWarningAlert();
       setBriefingStatus("error");
       setActionError(res?.error || "ไม่สามารถส่ง Daily Briefing ได้");
     }
@@ -69,7 +61,6 @@ export function AlertSettingsModal({
   };
 
   const handleResetCooldowns = () => {
-    SoundFX.playClick();
     clearPersistedAlerts();
     setResetSuccess(true);
     setTimeout(() => setResetSuccess(false), 3000);
@@ -462,7 +453,6 @@ export function AlertSettingsModal({
             </code>
             <button
               onClick={() => {
-                SoundFX.playClick();
                 const url = typeof window !== "undefined" ? `${window.location.origin}/api/cron` : "https://btc-options-desk.vercel.app/api/cron";
                 navigator.clipboard.writeText(url);
                 setResetSuccess(true);

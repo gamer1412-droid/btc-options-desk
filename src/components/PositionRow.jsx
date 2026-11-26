@@ -8,13 +8,13 @@ import { Pill } from "./Pill.jsx";
 export const POSITION_GRID_COLS = "85px 90px 50px 65px 65px 60px 75px 115px 95px 115px";
 export const POSITION_MIN_WIDTH = 815;
 
-export function PositionRow({ pos, btcPrice = 0, optionMarks = [], profileKey = null, onAnalyze, onOpenPayoff }) {
+export function PositionRow({ pos, btcPrice = 0, optionMarks = [], profileKey = null, equity = null, onAnalyze, onOpenPayoff }) {
   const [hovered, setHovered] = useState(false);
   const isCall = pos.type.includes("Call");
   const rollTarget = Math.abs(pos.delta || 0) >= 0.38 && Array.isArray(optionMarks) && optionMarks.length > 0
     ? findBestRollTarget(pos, optionMarks, btcPrice)
     : null;
-  const exit = evaluateExit(pos, { btcPrice, profileKey, rollTarget });
+  const exit = evaluateExit(pos, { btcPrice, profileKey, equity, rollTarget });
   const m = exit.metrics;
   const profit = exit.profitPct;
   const posThetaDollar = Math.abs(pos.theta) * (pos.size || 1);

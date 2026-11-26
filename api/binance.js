@@ -20,7 +20,7 @@
 
 import crypto from "crypto";
 import { requireAppAuth, enforceRateLimit } from "../lib/security.js";
-import { buildMarketIndicators } from "../lib/marketIndicators.js";
+import { buildMarketIndicators, calculateHistoricalVolRank } from "../lib/marketIndicators.js";
 
 const BINANCE_OPTIONS_BASE = "https://eapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
@@ -92,12 +92,22 @@ export default async function handler(req, res) {
         return res.status(200).json({ price: parseFloat(data.price) });
       }
 
+      case "btcKlines": {
+        // Public daily klines for the real-data backtest / verification tab.
+        const limit = Math.min(400, Math.max(60, Number(req.query.limit) || 200));
+        const klinesRes = await fetch(`${BINANCE_SPOT_BASE}/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=${limit}`);
+        if (!klinesRes.ok) throw new Error("Binance klines unavailable");
+        const klines = await klinesRes.json();
+        return res.status(200).json({ klines, limit });
+      }
+
       case "btcMarketContext": {
         // Public endpoint — enough daily history for EMA50, ADX14, realized volatility, and Deribit DVOL benchmark
-        const [tickerRes, klinesRes, deribitDvol] = await Promise.all([
+        const [tickerRes, klinesRes, deribitDvol, marksRes] = await Promise.all([
           fetch(`${BINANCE_SPOT_BASE}/api/v3/ticker/24hr?symbol=BTCUSDT`),
           fetch(`${BINANCE_SPOT_BASE}/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=120`),
           fetchDeribitDvol(),
+          fetch(`${BINANCE_OPTIONS_BASE}/eapi/v1/mark?underlying=BTCUSDT`).catch(() => null),
         ]);
         if (!tickerRes.ok || !klinesRes.ok) throw new Error("Binance market context unavailable");
         const ticker = await tickerRes.json();
@@ -111,6 +121,30 @@ export default async function handler(req, res) {
           ? rounded(deribitDvol - indicators.realizedVol30)
           : null;
 
+        // Market IV + real IV Rank from the current option chain and daily
+        // klines. This is the single source of truth for the entry filter; the
+        // browser no longer fabricates its own IV history.
+        let marketIv = null;
+        let ivRank = null;
+        let ivPercentile = null;
+        let ivHistoryCount = null;
+        if (marksRes && marksRes.ok) {
+          const marks = await marksRes.json().catch(() => []);
+          const ivs = (Array.isArray(marks) ? marks : [])
+            .map(m => Number(m.markIV))
+            .filter(v => Number.isFinite(v) && v > 0)
+            .map(v => (v <= 5 ? v * 100 : v));
+          if (ivs.length) {
+            marketIv = Math.round(ivs.reduce((s, v) => s + v, 0) / ivs.length);
+            const rank = calculateHistoricalVolRank(marketIv, klines, 90);
+            if (rank) {
+              ivRank = rank.ivRank;
+              ivPercentile = rank.ivPercentile;
+              ivHistoryCount = rank.count;
+            }
+          }
+        }
+
         return res.status(200).json({
           price: currentPrice,
           change24h: Math.round(change24h * 100) / 100,
@@ -123,6 +157,10 @@ export default async function handler(req, res) {
           adx14: rounded(indicators.adx14),
           realizedVol7: rounded(indicators.realizedVol7),
           realizedVol30: rounded(indicators.realizedVol30),
+          marketIv,
+          ivRank,
+          ivPercentile,
+          ivHistoryCount,
           dvol: deribitDvol,
           vrp,
         });

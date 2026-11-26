@@ -2,14 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { normalizePayoffSetup, calculateExpiryPayoff } from "../src/services/payoff.js";
 import { markPaperTrade } from "../src/services/paperTrading.js";
-import { calculatePortfolioCapacity, calculatePortfolioStress, calculatePositionSize, calculateDeltaHedge } from "../src/services/sizing.js";
+import { calculatePortfolioCapacity, calculatePortfolioStress, calculatePositionSize } from "../src/services/sizing.js";
 import { mapBinancePosition } from "../src/services/binance.js";
 import { requireAppAuth, requireCronAuth } from "../lib/security.js";
 import { calculateEMA, calculateRealizedVol, buildMarketIndicators, calculateHistoricalVolRank } from "../lib/marketIndicators.js";
-import { ensureBackfilledHistory, getIvRank, getIvPercentile } from "../src/services/ivHistory.js";
 import { deltaColor, classify, renderAnalysisHtml } from "../src/utils.js";
 import { classifyMarketRegime, stabilizeMarketRegime } from "../src/services/marketRegime.js";
-import { scanEntryOpportunities, calculateMaxPain } from "../src/services/scanner.js";
+import { scanEntryOpportunities } from "../src/services/scanner.js";
+import { evaluateEntryRules } from "../src/services/rulesEngine.js";
+import { breakevenWinRate, buildExitSnapshot } from "../src/services/exitEngine.js";
 import { checkAlerts, checkPortfolioAlerts, DEFAULT_ALERT_PREFERENCES } from "../src/services/alerts.js";
 import { sendTelegramMessage } from "../api/cron.js";
 import { hasBinanceCredentials, fetchBinanceSnapshot } from "../lib/binancePrivate.js";
@@ -152,7 +153,7 @@ test("regime engine selects range high IV and limits strategy to strangle", () =
     marketIv: 55,
   });
   assert.equal(regime.regime, "RANGE_HIGH_IV");
-  assert.deepEqual(regime.allowedStrategies, ["STRANGLE"]);
+  assert.deepEqual(regime.allowedStrategies, ["IRON_CONDOR", "STRANGLE"]);
   assert.equal(regime.isNoTrade, false);
 });
 
@@ -199,19 +200,19 @@ test("scanner produces no entry opportunities in a no-trade regime", () => {
   assert.deepEqual(results, []);
 });
 
-test("position alerts use the configured 35 percent take-profit target", () => {
+test("position alerts use the configured 60 percent take-profit target", () => {
   const alerts = checkAlerts([{
     id: "BTC-300101-90000-P",
     type: "Short Put",
     premium: 100,
-    currentPrice: 50,
-    pnl: 50,
+    currentPrice: 35,
+    pnl: 65,
     dte: 10,
     delta: -0.2,
   }], new Set(), DEFAULT_ALERT_PREFERENCES);
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].alertLevel, "TAKE_PROFIT");
-  assert.match(alerts[0].reason, />= 35%/);
+  assert.match(alerts[0].reason, />= 60%/);
 });
 
 test("server cron formats and sends entry signals to Telegram", async () => {
@@ -273,26 +274,48 @@ test("calculateHistoricalVolRank returns valid IV rank and percentile from daily
   assert.equal(emptyResult, null);
 });
 
-test("ensureBackfilledHistory seeds synthetic days and produces valid IV Rank in browser mock", () => {
-  const originalWindow = global.window;
-  const store = new Map();
-  global.window = {
-    localStorage: {
-      getItem: (k) => store.get(k) ?? null,
-      setItem: (k, v) => store.set(k, String(v)),
-      removeItem: (k) => store.delete(k),
-    },
+const highIvRangeRegime = {
+  regime: "RANGE_HIGH_IV", label: "RANGE + HIGH IV", color: "#c084fc",
+  allowedStrategies: ["IRON_CONDOR", "STRANGLE"], sizeMultiplier: 0.75,
+  confidence: 80, isNoTrade: false, reasons: ["range + high iv"],
+};
+
+test("entry gate needs real premium richness (VRP or klines-based IV Rank)", () => {
+  const opp = {
+    strategy: "IRON_CONDOR", dte: 14, callDelta: "0.20", putDelta: "-0.20",
+    isFullyHeld: false, isPartiallyHeld: false, maxRisk: 500,
   };
-  try {
-    const seeded = ensureBackfilledHistory(55);
-    assert.ok(seeded.length >= 6);
-    const rank = getIvRank(55);
-    const percentile = getIvPercentile(55);
-    assert.ok(typeof rank === "number" && rank >= 0 && rank <= 100);
-    assert.ok(typeof percentile === "number" && percentile >= 0 && percentile <= 100);
-  } finally {
-    global.window = originalWindow;
-  }
+  const thin = evaluateEntryRules(opp, { regime: highIvRangeRegime, vrp: 1, ivRank: 10, change24h: 0.5 }, null, []);
+  assert.equal(thin.isBlocked, true);
+  assert.ok(thin.reasons.some(r => r.includes("พรีเมียม")));
+
+  const richByVrp = evaluateEntryRules(opp, { regime: highIvRangeRegime, vrp: 8, ivRank: 10, change24h: 0.5 }, null, []);
+  assert.equal(richByVrp.checks.find(c => c.rule === "Premium Richness (VRP/IV Rank)").status, "PASS");
+  assert.equal(richByVrp.isBlocked, false);
+
+  const richByRank = evaluateEntryRules(opp, { regime: highIvRangeRegime, vrp: null, ivRank: 62, change24h: 0.5 }, null, []);
+  assert.equal(richByRank.isBlocked, false);
+});
+
+test("naked short premium is blocked unless explicitly enabled", () => {
+  const opp = { strategy: "STRANGLE", dte: 14, callDelta: "0.20", putDelta: "-0.20" };
+  const blocked = evaluateEntryRules(opp, { regime: highIvRangeRegime, vrp: 8, change24h: 0.5 });
+  assert.equal(blocked.isBlocked, true);
+  assert.ok(blocked.checks.some(c => c.rule === "Defined-Risk Policy" && c.status === "BLOCKED"));
+
+  const condor = evaluateEntryRules(
+    { strategy: "IRON_CONDOR", dte: 14, callDelta: "0.20", putDelta: "-0.20", maxRisk: 500 },
+    { regime: highIvRangeRegime, vrp: 8, change24h: 0.5 },
+  );
+  assert.ok(condor.checks.some(c => c.rule === "Defined-Risk Policy" && c.status === "PASS"));
+});
+
+test("exit math targets a reachable break-even win rate and snapshots the plan", () => {
+  assert.equal(breakevenWinRate(60, 100), 0.625);
+  assert.ok(breakevenWinRate(35, 150) > 0.8); // the old TP35 / SL1.5x setup
+  const snapshot = buildExitSnapshot({ strategy: "SHORT_PUT", premium: 100, equity: 10_000 });
+  assert.equal(snapshot.targetTpPct, 60);
+  assert.equal(snapshot.stopLossUsd, 75); // 0.75% of equity beats 1.0x credit
 });
 
 test("normalizePayoffSetup handles Short Call, Short Put, and Strangle positions correctly", () => {
@@ -343,34 +366,6 @@ test("utils deltaColor and classify align with v3.0 rules", () => {
   assert.equal(classify({ delta: 0.20, dte: 4, pnl: 10, premium: 100 }), "warning");
 });
 
-test("calculateDeltaHedge computes exact Futures rebalancing quantities and urgency", () => {
-  // Empty positions
-  const empty = calculateDeltaHedge([], 100_000);
-  assert.equal(empty.available, false);
-  assert.equal(empty.hedgeAction, "NONE");
-
-  // Neutral portfolio (+0.02 delta)
-  const neutral = calculateDeltaHedge([{ positionDelta: 0.02 }], 100_000);
-  assert.equal(neutral.available, true);
-  assert.equal(neutral.urgency, "NEUTRAL");
-  assert.equal(neutral.hedgeAction, "SHORT");
-  assert.equal(neutral.hedgeQtyBtc, 0.02);
-
-  // Caution portfolio (+0.20 delta >= 0.18 threshold)
-  const caution = calculateDeltaHedge([{ positionDelta: 0.20 }], 100_000);
-  assert.equal(caution.urgency, "CAUTION");
-  assert.equal(caution.hedgeAction, "SHORT");
-  assert.equal(caution.hedgeQtyBtc, 0.20);
-  assert.equal(caution.hedgeNotionalUsd, 20_000);
-
-  // Hedge required portfolio (-0.35 delta <= -0.25 limit)
-  const urgent = calculateDeltaHedge([{ positionDelta: -0.35 }], 100_000);
-  assert.equal(urgent.urgency, "HEDGE_REQUIRED");
-  assert.equal(urgent.hedgeAction, "LONG");
-  assert.equal(urgent.hedgeQtyBtc, 0.35);
-  assert.equal(urgent.hedgeNotionalUsd, 35_000);
-});
-
 test("calculatePortfolioStress evaluates multi-dimensional spot-gamma and vega shock matrix", () => {
   const positions = [
     { positionDelta: 0.05, positionGamma: -0.000002, positionVega: -15 },
@@ -390,23 +385,6 @@ test("calculatePortfolioStress evaluates multi-dimensional spot-gamma and vega s
   // Verify worst losses are quantified
   assert.ok(stress.worstLoss > 0);
   assert.ok(stress.worstLossPct > 0);
-});
-
-test("calculateMaxPain finds strike with minimal option buyer payout", () => {
-  // Strikes at 90k, 95k, 100k
-  const marks = [
-    { symbol: "BTC-250101-90000-C", strikePrice: 90000, openInterest: 50 },
-    { symbol: "BTC-250101-90000-P", strikePrice: 90000, openInterest: 5 },
-    { symbol: "BTC-250101-95000-C", strikePrice: 95000, openInterest: 20 },
-    { symbol: "BTC-250101-95000-P", strikePrice: 95000, openInterest: 20 },
-    { symbol: "BTC-250101-100000-C", strikePrice: 100000, openInterest: 10 },
-    { symbol: "BTC-250101-100000-P", strikePrice: 100000, openInterest: 60 },
-  ];
-  const maxPain = calculateMaxPain(marks, 95000);
-  assert.ok(maxPain);
-  assert.equal(maxPain.available, true);
-  assert.ok(Number.isFinite(maxPain.maxPainStrike));
-  assert.ok(Number.isFinite(maxPain.distancePct));
 });
 
 test("Iron Condor payoff calculation caps risk on both wings", () => {
@@ -450,83 +428,46 @@ test("renderAnalysisHtml formats bold, headers, code, and trading keywords safel
   assert.ok(html.includes("HEALTHY"));
 });
 
-test("exitEngine handles Quick TP, Profile TP, Trailing TP, Breakeven Stop, and Tight Gamma SL", () => {
-  // Quick TP within <= 4 days at 31%
-  const quick = evaluateExit({
-    id: "BTC-300101-90000-P",
-    type: "Short Put",
-    strike: 90000,
-    dte: 12,
-    delta: -0.15,
-    premium: 100,
-    currentPrice: 69,
-    pnl: 31,
-    size: 0.1,
-    daysHeld: 2,
-  });
-  assert.equal(quick.state, "QUICK_TP");
-  assert.equal(quick.tpLimitPrice != null, true);
+test("exitEngine books TP1, TP2, trailing, break-even and tight stop at 1.0x credit", () => {
+  const base = {
+    id: "BTC-300101-90000-P", type: "Short Put", strike: 90000, dte: 12,
+    delta: -0.15, premium: 100, size: 0.1,
+  };
+  const tp1 = evaluateExit({ ...base, currentPrice: 48, pnl: 52 });
+  assert.equal(tp1.state, "TP1");
+  assert.equal(tp1.tp2Pct, 60);
+  assert.equal(tp1.tpLimitPrice != null, true);
 
-  // CONSERVATIVE profile requires 50% TP (so 38% hits TP1, not TP2)
-  const consTp1 = evaluateExit({
-    id: "BTC-300101-90000-P",
-    type: "Short Put",
-    strike: 90000,
-    dte: 18,
-    delta: -0.15,
-    premium: 100,
-    currentPrice: 62,
-    pnl: 38,
-    size: 0.1,
-    daysHeld: 8,
-  }, { profileKey: "CONSERVATIVE" });
-  assert.equal(consTp1.state, "TP1");
-  assert.equal(consTp1.tp2Pct, 50);
+  const tp2 = evaluateExit({ ...base, currentPrice: 38, pnl: 62 });
+  assert.equal(tp2.state, "TP2");
 
-  // Trailing TP when peak >= 25% pulled back by >= 12%
-  const trail = evaluateExit({
-    id: "BTC-300101-90000-P",
-    type: "Short Put",
-    strike: 90000,
-    dte: 10,
-    delta: -0.22,
-    premium: 100,
-    currentPrice: 84,
-    pnl: 16,
-    size: 0.1,
-    daysHeld: 6,
-  }, { peakProfitPct: 30 });
+  // Trailing TP arms at +40% and fires on a 15pt pullback
+  const trail = evaluateExit({ ...base, dte: 10, delta: -0.22, currentPrice: 80, pnl: 20 }, { peakProfitPct: 45 });
   assert.equal(trail.state, "TRAILING_TP");
 
-  // Breakeven stop when peak >= 20% drops to <= 3%
-  const beStop = evaluateExit({
-    id: "BTC-300101-90000-P",
-    type: "Short Put",
-    strike: 90000,
-    dte: 10,
-    delta: -0.25,
-    premium: 100,
-    currentPrice: 98,
-    pnl: 2,
-    size: 0.1,
-    daysHeld: 6,
-  }, { peakProfitPct: 24 });
+  // Break-even stop after a +30% peak that falls back to <= 5%
+  const beStop = evaluateExit({ ...base, dte: 10, delta: -0.25, currentPrice: 97, pnl: 3 }, { peakProfitPct: 35 });
   assert.equal(beStop.state, "BREAKEVEN_STOP");
 
-  // Gamma zone tightens Short Put SL to 1.5x when DTE <= 5
-  const tightSl = evaluateExit({
-    id: "BTC-300101-90000-P",
-    type: "Short Put",
-    strike: 90000,
-    dte: 4,
-    delta: -0.45,
-    premium: 100,
-    currentPrice: 255,
-    pnl: -155,
-    size: 0.1,
-  });
+  // Gamma zone keeps the 1.0x credit stop
+  const tightSl = evaluateExit({ ...base, dte: 4, delta: -0.45, currentPrice: 255, pnl: -155 });
   assert.equal(tightSl.state, "HARD_STOP");
-  assert.equal(tightSl.stopMultiple, 1.5);
+  assert.equal(tightSl.stopMultiple, 1.0);
+});
+
+test("open positions keep the exit snapshot instead of a live profile", () => {
+  const base = {
+    id: "BTC-300101-90000-P", type: "Short Put", strike: 90000, dte: 14,
+    delta: -0.2, premium: 100, size: 0.1,
+  };
+  const at62 = evaluateExit({ ...base, currentPrice: 38, pnl: 62, targetTpPct: 60 }, { profileKey: "CONSERVATIVE" });
+  assert.equal(at62.state, "TP2");
+
+  const withHigherTarget = evaluateExit({ ...base, currentPrice: 38, pnl: 62, targetTpPct: 80 });
+  assert.notEqual(withHigherTarget.state, "TP2");
+
+  const snapStop = evaluateExit({ ...base, currentPrice: 190, pnl: -90, stopLossUsd: 80 });
+  assert.equal(snapStop.state, "HARD_STOP");
 });
 
 test("exitEngine detects slippage trap and prevents false TP when Ask is too wide", () => {
@@ -537,11 +478,11 @@ test("exitEngine detects slippage trap and prevents false TP when Ask is too wid
     dte: 12,
     delta: -0.15,
     entryPrice: 1000,
-    markPrice: 600,
-    askPrice: 900, // Executable buyback is only +10% even though Mark shows +40%
+    markPrice: 300,
+    askPrice: 900, // Executable buyback is only +10% even though Mark shows +70%
     premium: 100,
-    currentPrice: 60,
-    pnl: 40,
+    currentPrice: 30,
+    pnl: 70,
     size: 0.1,
   };
   const metrics = calculatePositionMetrics(pos, 100000);
@@ -563,8 +504,9 @@ test("exitEngine groups Iron Condor packages and protects long wings from false 
   assert.equal(packages[0].strategy, "IRON_CONDOR");
   assert.equal(packages[0].netCredit, 240); // 200+180-80-60
   assert.equal(packages[0].netPnl, 85); // 100-60+90-45 = +85 (35.4% of 240 -> triggers package TP!)
-  assert.equal(groupAlerts.length, 1);
-  assert.equal(groupAlerts[0].trigger, "GROUP_TAKE_PROFIT");
+  assert.equal(packages[0].netDelta, -0.004); // finite fallback when positionDelta is absent
+  // 35% of credit is below the 60% package target, so no group alert fires
+  assert.equal(groupAlerts.length, 0);
 
   // Ensure Long Put wing with -75% loss inside the Condor does NOT emit LONG_STOP_LOSS
   const alerts = checkAlerts(condorLegs, new Set(), DEFAULT_ALERT_PREFERENCES, { btcPrice: 100000 });
@@ -617,10 +559,10 @@ test("markPaperTrade auto-closes on TP/SL when autoManage is true and tracks pea
     openedAt: new Date(Date.now() - 6 * 86400000).toISOString(),
     legs: [{ symbol: "BTC-P", entryPrice: 1000, markPrice: 1000 }],
   };
-  const tpMarked = markPaperTrade(trade, new Map([["BTC-P", { markPrice: 600, askPrice: 620 }]]), { autoManage: true });
+  const tpMarked = markPaperTrade(trade, new Map([["BTC-P", { markPrice: 380, askPrice: 380 }]]), { autoManage: true });
   assert.equal(tpMarked.status, "CLOSED");
   assert.equal(tpMarked.closeReason, "AUTO_TP");
-  assert.equal(tpMarked.finalPnl, 38); // executable Ask PnL (1000 - 620) * 0.1
+  assert.equal(tpMarked.finalPnl, 62); // executable Ask PnL (1000 - 380) * 0.1
 });
 
 test("paper Iron Condor stops at 50% of defined max risk, not full credit", () => {
@@ -647,16 +589,35 @@ test("paper Iron Condor stops at 50% of defined max risk, not full credit", () =
   assert.equal(marked.slLimitDollar, -60); // 50% of $120 max risk
 });
 
+function condorMarks(code) {
+  return [
+    { symbol: `BTC-${code}-85000-P`, markPrice: 800, markIV: 0.65, delta: -0.20, theta: -25, gamma: 0.00001 },
+    { symbol: `BTC-${code}-80000-P`, markPrice: 200, markIV: 0.65, delta: -0.09, theta: -10, gamma: 0.00001 },
+    { symbol: `BTC-${code}-115000-C`, markPrice: 800, markIV: 0.65, delta: 0.20, theta: -25, gamma: 0.00001 },
+    { symbol: `BTC-${code}-120000-C`, markPrice: 200, markIV: 0.65, delta: 0.09, theta: -10, gamma: 0.00001 },
+  ];
+}
+
+test("backtest builds a deterministic dataset from real klines", () => {
+  const klines = [];
+  let price = 60000;
+  for (let i = 0; i < 150; i++) {
+    price = price * (1 + (i % 3 === 0 ? 0.012 : -0.009));
+    klines.push([Date.now() - (150 - i) * 86400000, String(price * 0.99), String(price * 1.01), String(price * 0.98), String(price)]);
+  }
+  const res = runBacktest({ klines, equity: 10000 });
+  assert.equal(res.meta.source, "binance-klines");
+  assert.ok(res.days > 30);
+  assert.ok(Number.isFinite(res.totalPnl));
+});
+
 test("backtest models gradual theta decay instead of instant day-1 full profit", () => {
   const expDate = new Date(Date.now() + 20 * 86400000);
   const yy = String(expDate.getUTCFullYear() % 100).padStart(2, "0");
   const mm = String(expDate.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(expDate.getUTCDate()).padStart(2, "0");
   const code = `${yy}${mm}${dd}`;
-  const dayMarks = [
-    { symbol: `BTC-${code}-85000-P`, markPrice: 800, markIV: 0.65, delta: -0.20, theta: -25, gamma: 0.00001 },
-    { symbol: `BTC-${code}-115000-C`, markPrice: 800, markIV: 0.65, delta: 0.20, theta: -25, gamma: 0.00001 },
-  ];
+  const dayMarks = condorMarks(code);
   const res = runBacktest({
     btcPrices: [100000, 100000, 100000],
     historicalMarks: [dayMarks, dayMarks, dayMarks],
@@ -678,11 +639,8 @@ test("backtest exits from real option marks instead of a delta-only model", () =
   const mm = String(expDate.getUTCMonth() + 1).padStart(2, "0");
   const dd = String(expDate.getUTCDate()).padStart(2, "0");
   const code = `${yy}${mm}${dd}`;
-  const entryMarks = [
-    { symbol: `BTC-${code}-85000-P`, markPrice: 800, markIV: 0.65, delta: -0.20, theta: -25, gamma: 0.00001 },
-    { symbol: `BTC-${code}-115000-C`, markPrice: 800, markIV: 0.65, delta: 0.20, theta: -25, gamma: 0.00001 },
-  ];
-  const crushedMarks = entryMarks.map(m => ({ ...m, markPrice: 300 }));
+  const entryMarks = condorMarks(code);
+  const crushedMarks = entryMarks.map(m => ({ ...m, markPrice: m.delta && Math.abs(m.delta) > 0.15 ? 300 : 100 }));
   const ctx = { price: 100000, change24h: 0, ema20: 100000, ema50: 100000, distFromEMA20: 0, distFromEMA50: 0, adx14: 15, realizedVol7: 35, realizedVol30: 35, marketIv: 65, ivRank: 60 };
   const res = runBacktest({
     btcPrices: [100000, 100000],
@@ -697,8 +655,8 @@ test("backtest exits from real option marks instead of a delta-only model", () =
 test("position sizing uses the same strategy stop multiple as live exits", () => {
   const account = { equity: 100_000, availableBalance: 100_000, marginUsed: 0 };
   const shortPut = calculatePositionSize(account, { strategy: "SHORT_PUT", totalPremium: 1_000, dte: 14 }, 100_000);
-  assert.equal(shortPut.stopMultiple, 1.5);
-  assert.equal(shortPut.maxLossPerBtc, 1_500);
+  assert.equal(shortPut.stopMultiple, 1.0);
+  assert.equal(shortPut.maxLossPerBtc, 1_000);
 
   const condor = calculatePositionSize(account, {
     strategy: "IRON_CONDOR",

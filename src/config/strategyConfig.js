@@ -1,24 +1,20 @@
-// ─── Central Strategy Configuration v3.0 (Regime-Aware Multi-Profile) ────────
-// BTC Option Desk — Production Trading Rules Specification v3.0
+// ─── Central Strategy Configuration v4.0 (Risk-First, Defined-Risk Default) ──
+// BTC Option Desk — Production Trading Rules Specification v4.0
+//
+// v4.0 change: the risk/reward asymmetry was inverted. Take profit is now 60%
+// of the credit (was 35%) while the stop is 1.0x the credit (was 1.5-2.0x), and
+// every stop is additionally capped by a fixed % of equity. Break-even win rate
+// therefore drops from ~81-85% to ~62.5%, which is inside the realised hit rate
+// of a 0.18-0.25 delta short in the 10-16 DTE zone.
+//
+// Only one risk profile is kept: the other two were never auto-selected and
+// only made the exit target non-deterministic.
 
 export const RISK_PROFILES = {
-  CONSERVATIVE: {
-    key: "CONSERVATIVE",
-    label: "🛡️ CONSERVATIVE (Wide Buffer)",
-    desc: "Delta ไกลมาก 0.15–0.18, DTE 18–25 วัน เน้นความปลอดภัยสูงสุด",
-    deltaMin: 0.14,
-    deltaMax: 0.19,
-    bullishPutMax: 0.22,
-    dtePreferredMin: 18,
-    dtePreferredMax: 25,
-    dteMin: 14,
-    dteMax: 30,
-    takeProfitPct: 50,
-  },
   BALANCED_ALPHA: {
     key: "BALANCED_ALPHA",
     label: "⚡ BALANCED ALPHA (Theta Fast)",
-    desc: "Delta 0.18–0.25, DTE 10–16 วัน Theta ละลายไว ปิด 35% หมุนเร็ว (แนะนำ)",
+    desc: "Delta 0.18–0.25, DTE 10–16 วัน, TP 60% ของพรีเมียม, Stop 1.0× เครดิต",
     deltaMin: 0.18,
     deltaMax: 0.25,
     bullishPutMax: 0.27,
@@ -26,29 +22,17 @@ export const RISK_PROFILES = {
     dtePreferredMax: 16,
     dteMin: 8,
     dteMax: 28,
-    takeProfitPct: 35,
-  },
-  HIGH_YIELD: {
-    key: "HIGH_YIELD",
-    label: "🔥 HIGH YIELD (Higher Gamma Risk)",
-    desc: "Delta 0.25–0.28, DTE 7–14 วัน เก็บกระแสเงินสดก้อนโต หมุนเงินเร็วสุดขีด",
-    deltaMin: 0.23,
-    deltaMax: 0.30,
-    bullishPutMax: 0.30,
-    dtePreferredMin: 7,
-    dtePreferredMax: 14,
-    dteMin: 7,
-    dteMax: 21,
-    takeProfitPct: 50,
+    takeProfitPct: 60,
+    stopLossCreditMultiple: 1.0,
   },
 };
 
 export const STRATEGY_CONFIG = {
-  version: "3.0",
-  name: "BTC Option Desk Yield Boost Production Rules",
+  version: "4.0",
+  name: "BTC Option Desk Risk-First Production Rules",
   activeProfile: "BALANCED_ALPHA",
 
-  // 1. Entry Delta Filters (Balanced Alpha Default)
+  // 1. Entry Delta Filters
   delta: {
     call: {
       preferredMin: 0.18,
@@ -63,9 +47,12 @@ export const STRATEGY_CONFIG = {
     },
   },
 
-  // 2. Implied Volatility (IV) Filter
+  // 2. Implied Volatility Filter — the real edge test is VRP (IV − RV30).
+  // IV Rank is measured from daily klines on the server, never from fabricated
+  // browser history. Either condition is enough to sell premium.
   iv: {
-    ivrMin: 35,             // IV Rank >= 35% — premium หนา คุ้ม tail risk
+    vrpMin: 5,              // DVOL − RV30 >= 5 vol points => premium is rich
+    ivrMin: 35,             // or IV Rank >= 35% against the real 90d RV series
     ivpMin: 40,
     lowIvpSizeMultiplier: 0.50,
   },
@@ -81,7 +68,8 @@ export const STRATEGY_CONFIG = {
     shortDteMultiplier: 0.80,
   },
 
-  // 4. Market Regime (Distance from BTC 20-Day Moving Average)
+  // 4. Market Regime (Distance from EMA20/50 for the UI summary only — the
+  // regime classifier is the single source of trend truth, see marketRegime.js)
   regime: {
     normalMaxPct: 7.0,
     elevatedMaxPct: 10.0,
@@ -96,10 +84,18 @@ export const STRATEGY_CONFIG = {
   // 6. Position & Portfolio Sizing
   sizing: {
     maxCapitalPerTradePct: 3.5,
-    cautionMarginPct: 30.0,       // Above this level, halve new-position size
-    maxTotalMarginPct: 35.0,      // Absolute hard ceiling for naked short premium
+    cautionMarginPct: 30.0,
+    maxTotalMarginPct: 35.0,
     maxTotalPortfolioRiskPct: 10.0,
     defaultLotSize: 0.01,
+    // Hard cap on the money at risk in one trade, as % of account equity.
+    // Applied on top of the credit-multiple stop and always wins when smaller.
+    riskBudgetPctPerTrade: 0.75,
+    // Defined-risk structures (credit spreads / iron condors) are the default.
+    // Naked short premium is opt-in only, and then at half size.
+    preferDefinedRisk: true,
+    allowNakedPremium: false,
+    nakedSizeMultiplier: 0.5,
   },
 
   // 7. Net Portfolio Delta
@@ -108,37 +104,38 @@ export const STRATEGY_CONFIG = {
     hardLimit: 0.25,
   },
 
-  // 8. Layered Exit Rules (Take Profit + Stop Loss)
-  // TP1 = close half and move stop to breakeven. TP2 = close the rest.
-  // Stop multiples are measured against the credit received, not the option mark.
+  // 8. Exit Rules (TP1 part-booking -> TP2 full close, 1x credit stop)
+  // Stop measured against the credit received, then capped by the risk budget.
   exit: {
-    mainTpPct: 35,          // full take-profit target (% of original premium)
-    tp1Pct: 25,             // partial take-profit target
-    tp1ClosePct: 50,        // close 50% at TP1, keep 50% as runner
-    quickTpPct: 30,         // 30% within <= 4 calendar days -> CLOSE ALL
-    quickTpDays: 4,
+    mainTpPct: 60,
+    tp1Pct: 50,
+    tp1ClosePct: 50,
     dteStop: 2,
     dteReview: 4,
-    hardStopLossMultiplier: 2.0,
+    hardStopLossMultiplier: 1.0,
     stopLossMultipleByStrategy: {
-      SHORT_PUT: 1.5,
-      SHORT_CALL: 1.5,
-      SKEWED_STRANGLE: 2.0,
-      STRANGLE: 2.0,
+      SHORT_PUT: 1.0,
+      SHORT_CALL: 1.0,
+      SKEWED_STRANGLE: 1.0,
+      STRANGLE: 1.0,
       IRON_CONDOR: 1.0,
-      SINGLE: 2.0,
+      PUT_CREDIT_SPREAD: 1.0,
+      CALL_CREDIT_SPREAD: 1.0,
+      SINGLE: 1.0,
     },
-    condorMaxRiskStopPct: 50,   // Iron Condor: never risk more than 50% of max defined risk
-    longStopLossPct: 50,        // Long options: stop at -50% of premium paid
-    minRemainingPremiumPct: 15, // Close when only 15% of credit is left (85% captured)
+    condorMaxRiskStopPct: 50,   // defined-risk: never risk > 50% of max risk
+    longStopLossPct: 50,
+    minRemainingPremiumPct: 15,
     moveStopToBreakeven: true,
-    trailingArmPct: 25,         // Arm trailing profit lock once profit >= 25%
-    trailingPullbackPct: 12,    // Trigger trailing TP if profit pulls back >= 12 pts from peak
-    breakevenArmPct: 20,        // Protect trades that reached >= 20% from turning red
-    breakevenFloorPct: 3,       // Trigger breakeven stop if profit drops to <= 3%
-    tightStopDteThreshold: 5,   // Gamma zone: tighten SL when DTE <= 5 days
-    tightStopLossMultiplier: 1.5,// Max 1.5x premium in Gamma zone
-    nearStrikeBufferPct: 2.0,   // Warn when spot is within 2% of short strike
+    // Arm the profit lock later so the 60% target has room to be reached.
+    trailingArmPct: 40,
+    trailingPullbackPct: 15,
+    breakevenArmPct: 30,
+    breakevenFloorPct: 5,
+    tightStopDteThreshold: 5,   // Gamma zone: tighten stop when DTE <= 5
+    tightStopLossMultiplier: 1.0,
+    nearStrikeBufferPct: 2.0,
+    backtestSlippagePct: 2.0,
   },
 
   // 9. Delta Defense & Strike Breach
@@ -168,10 +165,18 @@ export const STRATEGY_CONFIG = {
     blockBeforeCPI_FOMC_Days: 1,
   },
 
-  // 13. Liquidity / Spread Filter
+  // 13. Liquidity Filter — every leg must be executable, not just "not terrible"
   liquidity: {
-    maxSpreadPct: 5,        // BLOCK if (ask-bid)/markPrice*100 > 5%
-    warnSpreadPct: 3,       // WARNING if 3-5%
-    minVolume: 1,           // minimum 24h volume (contracts) — if API provides it
+    maxSpreadPct: 3,        // BLOCK when any leg spread > 3% of mark
+    warnSpreadPct: 2,       // WARNING between 2-3%
+    minVolume: 1,           // BLOCK when a leg reports zero 24h volume
+  },
+
+  // 14. Backtest / verification defaults (real klines path)
+  backtest: {
+    days: 180,
+    startingEquity: 10000,
+    dte: 14,
+    assumedVrpVolPoints: 6,
   },
 };

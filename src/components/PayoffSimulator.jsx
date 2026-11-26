@@ -1,7 +1,6 @@
 import { useState, useMemo } from "react";
 import { T } from "../tokens.js";
 import { fmtUSD, pnlColor } from "../utils.js";
-import { SoundFX } from "../services/soundFx.js";
 import { normalizePayoffSetup, calculateExpiryPayoff } from "../services/payoff.js";
 
 export function PayoffSimulator({
@@ -123,7 +122,6 @@ export function PayoffSimulator({
 
           <button
             onClick={() => {
-              SoundFX.playClick();
               onClose?.();
             }}
             style={{
@@ -309,7 +307,6 @@ export function PayoffSimulator({
           </button>
           <button
             onClick={() => {
-              SoundFX.playClick();
               onClose?.();
             }}
             style={{

@@ -1,6 +1,5 @@
 import { STRATEGY_CONFIG, RISK_PROFILES } from "../config/strategyConfig.js";
 import { classifyMarketRegime, MARKET_REGIMES } from "./marketRegime.js";
-import { getIvRank, getIvPercentile, getHistoryStats } from "./ivHistory.js";
 
 // ─── Dynamic Market Regime & Optimal Profile Selector ─────────────────────────
 export function determineOptimalMarketProfile(marketContext = {}, accountInfo = null, currentPositions = []) {
@@ -12,35 +11,12 @@ export function determineOptimalMarketProfile(marketContext = {}, accountInfo = 
   const currentMarketIv = hasMarketData ? Number(marketIv) : null;
   const marginPct = accountInfo?.marginPct ?? 0;
 
-  let chosenKey = "BALANCED_ALPHA";
-  let rationale = "";
-  let tag = "⚡ BALANCED ALPHA";
-  let tagColor = "#00f0a8";
-
-  if (regime.isNoTrade) {
-    chosenKey = "CONSERVATIVE";
-    tag = `⛔ ${regime.label}`;
-    tagColor = regime.color;
-    rationale = `${regime.reasons.join(" — ")} ระบบเลือก NO_TRADE และไม่ส่งสัญญาณเปิดสถานะใหม่`;
-  }
-  // 1. CONSERVATIVE TRIGGER: High Volatility, Extreme Distance, Bearish Dump, Extreme IV, or High Margin
-  else if (marginPct >= 22 || regime.regime === MARKET_REGIMES.RANGE_HIGH_IV) {
-    chosenKey = "CONSERVATIVE";
-    tag = "🛡️ CONSERVATIVE (DEFENSIVE)";
-    tagColor = "#38bdf8";
-    if (marginPct >= 22) {
-      rationale = `Margin ในพอร์ตค่อนข้างสูง (${marginPct}% / ${STRATEGY_CONFIG.sizing.maxTotalMarginPct}% Hard Max) — ระบบเลือกแผน Conservative เพื่อจำกัดความเสี่ยง`;
-    } else {
-      rationale = `${regime.reasons.join(" — ")} เลือก Conservative Strangle และลดขนาดตาม Regime`;
-    }
-  }
-  // Bull trend: directional premium only. High-yield is never auto-selected.
-  else {
-    chosenKey = "BALANCED_ALPHA";
-    tag = "⚡ BALANCED ALPHA";
-    tagColor = "#00f0a8";
-    rationale = `${regime.reasons.join(" — ")} เลือกเฉพาะกลยุทธ์ Bullish ที่ผ่านกฎและลดขนาดตาม Regime`;
-  }
+  // Single profile: the regime still drives size and strategy, but the exit
+  // target is no longer swapped under an open position.
+  const chosenKey = "BALANCED_ALPHA";
+  const tag = regime.label;
+  const tagColor = regime.color;
+  const rationale = regime.reasons.join(" — ");
 
   const profile = RISK_PROFILES[chosenKey] || RISK_PROFILES.BALANCED_ALPHA;
 
@@ -98,29 +74,12 @@ export function scanEntryOpportunities(
   const regime = marketContext.regime?.regime ? marketContext.regime : classifyMarketRegime({ ...marketContext, marketIv });
   if (regime.isNoTrade) return [];
 
-  // ── Resolve real IV Rank / Percentile from rolling 90-day history ──────────
-  // marketIv may come from caller or marketContext; prefer explicit marketIv.
-  const resolvedMarketIv = marketIv ?? marketContext.marketIv ?? marketContext.ivRank != null ? marketIv : marketContext.marketIv;
-  const effectiveMarketIv = Number.isFinite(Number(marketIv)) ? Number(marketIv) : (Number.isFinite(Number(marketContext.marketIv)) ? Number(marketContext.marketIv) : null);
-  let realIvRank = null;
-  let realIvPercentile = null;
-  let ivHistoryStats = null;
-  try {
-    ivHistoryStats = getHistoryStats();
-    if (effectiveMarketIv != null) {
-      realIvRank = getIvRank(effectiveMarketIv);
-      realIvPercentile = getIvPercentile(effectiveMarketIv);
-    }
-    // Also allow marketContext already carrying rank (from App.jsx)
-    if (realIvRank == null && marketContext.ivRank != null && Number.isFinite(Number(marketContext.ivRank))) {
-      realIvRank = Number(marketContext.ivRank);
-    }
-    if (realIvPercentile == null && marketContext.ivPercentile != null && Number.isFinite(Number(marketContext.ivPercentile))) {
-      realIvPercentile = Number(marketContext.ivPercentile);
-    }
-  } catch {}
-
-  // If no history (<7 days) realIvRank will be null → rulesEngine will BLOCK
+  // IV Rank / Percentile come from the server (calculateHistoricalVolRank over
+  // daily klines). There is no browser-side shortcut: fabricated history was
+  // what let the IV gate pass on invented numbers.
+  const realIvRank = Number.isFinite(Number(marketContext.ivRank)) ? Number(marketContext.ivRank) : null;
+  const realIvPercentile = Number.isFinite(Number(marketContext.ivPercentile)) ? Number(marketContext.ivPercentile) : null;
+  const ivHistoryCount = Number.isFinite(Number(marketContext.ivHistoryCount)) ? Number(marketContext.ivHistoryCount) : null;
 
   // If no profile key is provided or passed dynamically, auto-determine the best profile
   let activeProfileKey = selectedProfileKey;
@@ -198,7 +157,10 @@ export function scanEntryOpportunities(
     // Liquidity filter: skip unexecutable contracts with extreme spread (> 15%)
     // Contracts within 5-15% are retained as secondary fallback if tighter strikes are unavailable
     const liqCfg = cfg.liquidity || { maxSpreadPct: 5, minVolume: 1 };
-    if (spreadPct != null && spreadPct > (liqCfg.maxSpreadPct * 3)) continue;
+    // Executability gate: a wide or untraded leg cannot be filled, so it is
+    // not an opportunity no matter how good the premium looks.
+    if (spreadPct != null && spreadPct > (liqCfg.maxSpreadPct ?? 3)) continue;
+    if (volume != null && Number.isFinite(volume) && volume <= 0) continue;
 
     const expiry = new Date(expMs).toISOString().slice(0, 10);
     const isHeld = heldSymbols.has(m.symbol) || heldKeys.has(`${expiry}-${strike}-${parts[3]}`);
@@ -290,7 +252,7 @@ export function scanEntryOpportunities(
         marketIv: marketIv ?? bestPut.iv,
         ivRank: realIvRank,
         ivPercentile: realIvPercentile,
-        ivHistoryCount: ivHistoryStats?.count ?? 0,
+        ivHistoryCount,
         premiumPerBtc: putPremium,
         expiryDate: expiry,
         putLeg: bestPut,
@@ -307,6 +269,78 @@ export function scanEntryOpportunities(
         bidPrice: bestPut.bidPrice ?? null,
         askPrice: bestPut.askPrice ?? null,
       });
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // 1b. STRATEGY: Bull Put Credit Spread (defined risk — default product)
+    // ──────────────────────────────────────────────────────────────────────────
+    if (bestBullishPut) {
+      const wingPuts = puts
+        .filter(p => p.strike < bestBullishPut.strike && Math.abs(p.delta) >= 0.05 && Math.abs(p.delta) <= 0.15);
+      const longPut = pickBestContract(wingPuts, -0.09, cfg.liquidity?.maxSpreadPct ?? 3);
+
+      if (longPut) {
+        const isPutHeld = Boolean(bestBullishPut.isHeld);
+        const netCredit = Math.round(bestBullishPut.markPrice - longPut.markPrice);
+        const width = bestBullishPut.strike - longPut.strike;
+        const maxRisk = width - netCredit;
+
+        if (netCredit > 0 && maxRisk > 0) {
+          const returnOnRiskPct = ((netCredit / maxRisk) * 100).toFixed(1);
+          const annualizedYield = dte > 0 ? Math.round((Number(returnOnRiskPct) * (365 / dte))) : 0;
+          const netTheta = Math.round(Math.abs(bestBullishPut.theta) - Math.abs(longPut.theta));
+          const spreadScore = baseDTEScore + (isBullishRegime ? 70 : 0) + (netCredit / 4) + (annualizedYield / 3) + 25;
+
+          results.push({
+            id: `PUT_CREDIT_SPREAD-${bestBullishPut.symbol}_${longPut.symbol}`,
+            strategy: "PUT_CREDIT_SPREAD",
+            strategyName: "BULL PUT CREDIT SPREAD (DEFINED RISK)",
+            badgeText: "PUT SPREAD",
+            badgeColor: "#22c55e",
+            isDefinedRisk: true,
+            expiry,
+            dte,
+            btcPrice: Math.round(btcPrice),
+            put: bestBullishPut,
+            longPut,
+            putStrike: bestBullishPut.strike,
+            longPutStrike: longPut.strike,
+            putDelta: bestBullishPut.delta.toFixed(2),
+            longPutDelta: longPut.delta.toFixed(2),
+            putMark: bestBullishPut.markPrice,
+            longPutMark: longPut.markPrice,
+            totalPremium: netCredit,
+            netCredit,
+            maxRisk,
+            width,
+            totalTheta: Math.max(0, netTheta),
+            breakevenLow: Math.round(bestBullishPut.strike - netCredit),
+            putDistancePct: (((btcPrice - bestBullishPut.strike) / btcPrice) * 100).toFixed(1),
+            returnOnMarginPct: returnOnRiskPct,
+            returnOnRiskPct,
+            annualizedYield,
+            marketIv: marketIv ?? bestBullishPut.iv,
+            ivRank: realIvRank,
+            ivPercentile: realIvPercentile,
+            ivHistoryCount,
+            premiumPerBtc: netCredit,
+            expiryDate: expiry,
+            putLeg: bestBullishPut,
+            longPutLeg: longPut,
+            isPreferredDTE,
+            isIdealDTE,
+            isPutHeld,
+            isFullyHeld: isPutHeld && Boolean(longPut.isHeld),
+            isPartiallyHeld: isPutHeld || Boolean(longPut.isHeld),
+            score: spreadScore,
+            putSpreadPct: bestBullishPut.spreadPct ?? null,
+            spreadPct: Math.max(bestBullishPut.spreadPct ?? 0, longPut.spreadPct ?? 0) || null,
+            maxSpreadPct: Math.max(...[bestBullishPut.spreadPct, longPut.spreadPct].filter(v => v != null)),
+            volume: Math.min(bestBullishPut.volume ?? Infinity, longPut.volume ?? Infinity) === Infinity
+              ? null : Math.min(bestBullishPut.volume ?? Infinity, longPut.volume ?? Infinity),
+          });
+        }
+      }
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -371,7 +405,7 @@ export function scanEntryOpportunities(
         marketIv: marketIv ?? Math.round((bestSkewPut.iv + bestSkewCall.iv) / 2),
         ivRank: realIvRank,
         ivPercentile: realIvPercentile,
-        ivHistoryCount: ivHistoryStats?.count ?? 0,
+        ivHistoryCount,
         premiumPerBtc: totalPremium,
         expiryDate: expiry,
         putLeg: bestSkewPut,
@@ -452,7 +486,7 @@ export function scanEntryOpportunities(
         marketIv: marketIv ?? Math.round((bestPut.iv + bestCall.iv) / 2),
         ivRank: realIvRank,
         ivPercentile: realIvPercentile,
-        ivHistoryCount: ivHistoryStats?.count ?? 0,
+        ivHistoryCount,
         premiumPerBtc: totalPremium,
         expiryDate: expiry,
         putLeg: bestPut,
@@ -538,7 +572,7 @@ export function scanEntryOpportunities(
             marketIv: marketIv ?? Math.round((bestPut.iv + bestCall.iv) / 2),
             ivRank: realIvRank,
             ivPercentile: realIvPercentile,
-            ivHistoryCount: ivHistoryStats?.count ?? 0,
+            ivHistoryCount,
             premiumPerBtc: netCredit,
             expiryDate: expiry,
             putLeg: bestPut,
@@ -560,75 +594,18 @@ export function scanEntryOpportunities(
     }
   }
 
+  const nakedStrategies = new Set(["SHORT_PUT", "SHORT_CALL", "SKEWED_STRANGLE", "STRANGLE"]);
+  const definedRiskParent = { IRON_CONDOR: "STRANGLE", PUT_CREDIT_SPREAD: "SHORT_PUT", CALL_CREDIT_SPREAD: "SHORT_CALL" };
+
   return results
     .filter(opportunity => {
+      // Defined risk is the default product; naked premium is opt-in only.
+      if (nakedStrategies.has(opportunity.strategy) && !cfg.sizing.allowNakedPremium) return false;
       if (regime.allowedStrategies.includes(opportunity.strategy)) return true;
-      if (opportunity.strategy === "IRON_CONDOR" && regime.allowedStrategies.includes("STRANGLE")) return true;
+      const parent = definedRiskParent[opportunity.strategy];
+      if (parent && regime.allowedStrategies.includes(parent)) return true;
       return false;
     })
     .map(opportunity => ({ ...opportunity, marketRegime: regime.regime, regimeConfidence: regime.confidence }))
     .sort((a, b) => b.score - a.score);
-}
-
-/**
- * Calculate Max Pain Strike & Strike Clustering across options chain
- */
-export function calculateMaxPain(marksData = [], btcPrice = 0) {
-  if (!Array.isArray(marksData) || marksData.length === 0 || btcPrice <= 0) {
-    return { available: false, maxPainStrike: null, distancePct: null };
-  }
-
-  const minSpot = btcPrice * 0.65;
-  const maxSpot = btcPrice * 1.45;
-
-  const strikeMap = new Map();
-  for (const m of marksData) {
-    const parts = m.symbol?.split("-") || [];
-    const strike = Number(m.strikePrice) || Number(parts[2]);
-    if (!strike || strike < minSpot || strike > maxSpot) continue;
-
-    const optType = parts[3] === "C" ? "C" : parts[3] === "P" ? "P" : (m.symbol?.endsWith("-C") ? "C" : (m.symbol?.endsWith("-P") ? "P" : null));
-    if (!optType) continue;
-
-    const weight = Number(m.sumOpenInterest ?? m.openInterest ?? m.volume ?? 1);
-    const validWeight = (Number.isFinite(weight) && weight > 0) ? weight : 1;
-
-    if (!strikeMap.has(strike)) {
-      strikeMap.set(strike, { callWeight: 0, putWeight: 0, strike });
-    }
-    const entry = strikeMap.get(strike);
-    if (optType === "C") entry.callWeight += validWeight;
-    else entry.putWeight += validWeight;
-  }
-
-  const strikes = Array.from(strikeMap.keys()).sort((a, b) => a - b);
-  if (strikes.length < 3) {
-    return { available: false, maxPainStrike: null, distancePct: null };
-  }
-
-  let minPain = Infinity;
-  let maxPainStrike = strikes[0];
-
-  for (const targetPrice of strikes) {
-    let totalPainAtTarget = 0;
-    for (const [s, { callWeight, putWeight }] of strikeMap.entries()) {
-      if (targetPrice > s) totalPainAtTarget += (targetPrice - s) * callWeight;
-      if (targetPrice < s) totalPainAtTarget += (s - targetPrice) * putWeight;
-    }
-    if (totalPainAtTarget < minPain) {
-      minPain = totalPainAtTarget;
-      maxPainStrike = targetPrice;
-    }
-  }
-
-  const distancePct = Math.round(((maxPainStrike - btcPrice) / btcPrice) * 1000) / 10;
-
-  return {
-    available: true,
-    maxPainStrike,
-    distancePct,
-    formattedMaxPain: `$${maxPainStrike.toLocaleString()}`,
-    isBelowSpot: maxPainStrike < btcPrice,
-    isAboveSpot: maxPainStrike > btcPrice,
-  };
 }
